@@ -218,10 +218,21 @@ CREATE TABLE archive_file (
 """
 
 
+_FAVOURITE = r"""
+-- The heart: a photograph you love, separate from how many stars it has. Kept
+-- in the sidecar too (xmp:Label), so a rebuild does not lose it.
+ALTER TABLE photo ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0
+    CHECK (favourite IN (0, 1));
+
+CREATE INDEX idx_photo_favourite ON photo(favourite);
+"""
+
+
 #: Every migration, in order. Append; never edit one that has shipped.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "initial schema", _INITIAL_SCHEMA),
     Migration(2, "archive drive and the Mac working set", _ARCHIVE),
+    Migration(3, "favourites", _FAVOURITE),
 )
 
 #: The version a freshly migrated catalog ends up at.

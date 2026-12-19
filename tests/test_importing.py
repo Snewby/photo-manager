@@ -372,6 +372,21 @@ def test_an_imported_photograph_gets_a_sidecar_carrying_its_rating(
     assert read_sidecar(landed) == Sidecar(rating=4)
 
 
+def test_a_heart_from_the_card_reaches_the_catalog_and_the_sidecar(
+    settings: Settings, card: Path, catalog: Catalog
+) -> None:
+    put(card, "DSCF1029.JPG", fixtures.BURST_FIRST)
+    decisions = {0: Decision(verdict=Verdict.KEEP, favourite=True)}
+    plan = plan_import(scan(settings), decisions, settings)
+
+    execute_import(plan, catalog)
+
+    landed = settings.library_root / plan.photos[0].target
+    assert read_sidecar(landed) == Sidecar(favourite=True)
+    [row] = catalog.photos.all()
+    assert row.favourite is True
+
+
 def test_both_halves_of_a_pair_get_a_sidecar(
     settings: Settings, card: Path, catalog: Catalog
 ) -> None:

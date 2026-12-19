@@ -537,6 +537,7 @@ def _write_photo(catalog: Catalog, item: _Read) -> Photo:
             focal_length=item.metadata.focal_length,
             orientation=item.metadata.orientation,
             rating=item.sidecar.rating,
+            favourite=item.sidecar.favourite,
             on_mac=item.on_mac,
         )
     )
@@ -769,6 +770,7 @@ class PhotoTags:
     event: str | None = None
     people: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
+    favourite: bool = False
 
     @property
     def empty(self) -> bool:
@@ -794,6 +796,7 @@ def tags_in(catalog: Catalog) -> dict[str, PhotoTags]:
             event=None if session is None else session.event,
             people=tuple(sorted(p.name for p in catalog.photos.people(photo.id))),
             tags=tuple(sorted(t.name for t in catalog.photos.tags(photo.id))),
+            favourite=photo.favourite,
         )
     return result
 
@@ -809,7 +812,7 @@ class Difference:
 
     def fields(self) -> list[str]:
         return [
-            name for name in ("rating", "location", "event", "people", "tags")
+            name for name in ("rating", "location", "event", "people", "tags", "favourite")
             if getattr(self.before, name) != getattr(self.after, name)
         ]
 

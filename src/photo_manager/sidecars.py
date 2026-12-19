@@ -62,6 +62,7 @@ __all__ = [
     "render_xmp",
     "parse_xmp",
     "NAMESPACES",
+    "FAVOURITE_LABEL",
 ]
 
 
@@ -91,6 +92,13 @@ _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 def _q(prefix: str, name: str) -> str:
     return f"{{{NAMESPACES[prefix]}}}{name}"
 
+
+#: What ``xmp:Label`` says on a favourite. The label is shared with other
+#: software (Lightroom's colour labels live there), so this app owns it only
+#: when it says this: marking a favourite sets it, unmarking one clears it only
+#: if it still says this, and any other label is left exactly as it was.
+FAVOURITE_LABEL = "Favourite"
+_LABEL = "{http://ns.adobe.com/xap/1.0/}Label"
 
 #: Every property this app claims ownership of. A write replaces exactly these
 #: and nothing else; anything not in this list belongs to whoever put it there.
@@ -122,6 +130,9 @@ class Sidecar:
     #: mean rewriting every sidecar in the library.
     latitude: float | None = None
     longitude: float | None = None
+    #: The heart. Written as ``xmp:Label`` = ``Favourite``, which Lightroom
+    #: and Bridge show as the photograph's label; see :data:`FAVOURITE_LABEL`.
+    favourite: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.rating <= 5:
@@ -152,6 +163,7 @@ def sidecar_for(catalog: "Catalog", photo: "Photo") -> Sidecar:
         tags=tuple(tag.name for tag in catalog.photos.tags(photo.id)),
         latitude=None if location is None else location.latitude,
         longitude=None if location is None else location.longitude,
+        favourite=photo.favourite,
     )
 
 
@@ -286,6 +298,7 @@ def render_xmp(sidecar: Sidecar, *, existing: str | None = None) -> str:
         description.attrib.pop(owned, None)
 
     _text(description, _q("xmp", "Rating"), str(sidecar.rating))
+    _write_label(description, sidecar.favourite)
     if sidecar.location:
         _text(description, _q("photoshop", "City"), sidecar.location)
         _text(description, _q("Iptc4xmpCore", "Location"), sidecar.location)
@@ -309,6 +322,23 @@ def render_xmp(sidecar: Sidecar, *, existing: str | None = None) -> str:
         f"{body}\n"
         '<?xpacket end="w"?>\n'
     )
+
+
+def _write_label(description: ET.Element, favourite: bool) -> None:
+    """Set or clear the favourite label without touching anyone else's."""
+    current = [element for element in description.findall(_LABEL)]
+    attribute = description.attrib.get(_LABEL)
+    ours = [e for e in current if (e.text or "").strip() == FAVOURITE_LABEL]
+    if favourite:
+        for element in current:
+            description.remove(element)
+        description.attrib.pop(_LABEL, None)
+        _text(description, _LABEL, FAVOURITE_LABEL)
+        return
+    for element in ours:
+        description.remove(element)
+    if attribute is not None and attribute.strip() == FAVOURITE_LABEL:
+        description.attrib.pop(_LABEL, None)
 
 
 def _document(existing: str | None) -> tuple[ET.Element, ET.Element]:
@@ -438,6 +468,10 @@ def _absorb(sidecar: Sidecar, description: ET.Element) -> Sidecar:
             changes["rating"] = min(5, max(0, int(float(rating))))
         except ValueError:
             pass
+
+    label = scalar(_LABEL)
+    if label is not None:
+        changes["favourite"] = label == FAVOURITE_LABEL
 
     # Iptc4xmpCore:Location first: photoshop:City is the compatibility copy,
     # and if the two disagree the IPTC one is the one this app wrote.

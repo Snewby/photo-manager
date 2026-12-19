@@ -33,6 +33,19 @@
 
 const $ = (id) => document.getElementById(id);
 
+/* A page the browser kept from before an update, running this newer script,
+ * would find none of what the script looks for and draw nothing. A reload
+ * always asks the server for the page again, so one is enough — and only
+ * one, so a real fault cannot loop. */
+if (!$("d-fav")) {
+  if (!sessionStorage.getItem("pm.reloadedForUpdate")) {
+    sessionStorage.setItem("pm.reloadedForUpdate", "1");
+    location.reload();
+  }
+} else {
+  sessionStorage.removeItem("pm.reloadedForUpdate");
+}
+
 const PAGE = 120;
 
 const state = {
@@ -112,6 +125,8 @@ async function load(params, { append = false, push = true } = {}) {
       window.scrollTo({ top: 0 });
     }
 
+    state.archive = data.archive;
+    state.drive = data.drive || "Drive";
     drawTiles(data.photos);
     drawSummary(data);
   } catch (exc) {
@@ -129,6 +144,7 @@ async function load(params, { append = false, push = true } = {}) {
 /* The order is the server's (`DIMENSIONS`), so the panel does not have its own
  * opinion about what comes first. */
 const HEADINGS = {
+  favourite: "Favourites",
   location: "Place",
   event: "Event",
   person: "People",
@@ -291,7 +307,6 @@ function drawTiles(photos) {
 
     node.querySelector(".card__open").onclick = () => openDetail(photo.id);
     node.querySelector(".card__raw").hidden = !photo.has_raw;
-    node.querySelector(".card__drive").hidden = photo.on_mac !== false;
 
     const when = node.querySelector(".card__when");
     when.textContent = photo.captured_at.slice(0, 10);
@@ -310,14 +325,35 @@ function drawTiles(photos) {
   }
 }
 
-/** Put a photograph's rating and place on its tile. */
+/** Put a photograph's rating, heart, place and whereabouts on its tile. */
 function drawTile(id, photo) {
   const tile = state.tiles.get(id);
   if (!tile) return;
   const rating = tile.querySelector(".card__rating");
   rating.textContent = "★".repeat(photo.rating);
   rating.hidden = photo.rating === 0;
+  tile.querySelector(".card__fav").hidden = !photo.favourite;
   tile.querySelector(".card__where").textContent = photo.location || "";
+  // The detail payload calls "on the drive" archived_at; a tile, on_drive.
+  const onDrive = photo.on_drive ?? Boolean(photo.archived_at);
+  drawWhere(tile.querySelector(".card__loc"), photo.on_mac, onDrive);
+}
+
+/* Where a photograph is: this Mac and the archive drive, each lit or not —
+ * drawn the same on the card page, so "both" looks like "both" everywhere. */
+function drawWhere(node, onMac, onDrive) {
+  node.replaceChildren();
+  if (!state.archive) return;
+  for (const [text, on, title] of [
+    ["Mac", onMac, onMac ? "On this Mac" : "Not on this Mac (freed up)"],
+    [state.drive, onDrive, onDrive ? `Verified on ${state.drive}` : `Not on ${state.drive} yet`],
+  ]) {
+    const pill = document.createElement("span");
+    pill.className = `loc ${on ? "loc--on" : "loc--off"}`;
+    pill.textContent = `${on ? "✓" : "✗"} ${text}`;
+    pill.title = title;
+    node.append(pill);
+  }
 }
 
 function drawSummary(data) {
@@ -439,6 +475,9 @@ function drawDetail(photo) {
   $("detail-name").textContent = photo.name;
   drawPosition(photo.neighbours);
   drawStars(photo.rating);
+  drawHeart(photo.favourite);
+  if (photo.archive) state.archive = true;
+  drawWhere($("d-where"), photo.on_mac, Boolean(photo.archived_at));
   drawFrameForm(photo);
   drawOutingForm(photo);
   drawFacts(photo);
@@ -629,8 +668,6 @@ async function redrawDetail(saved) {
   state.detail = { ...saved, neighbours: state.detail.neighbours };
   drawDetail(state.detail);
   drawTile(saved.id, state.detail);
-  const tile = state.tiles.get(saved.id);
-  if (tile) tile.querySelector(".card__drive").hidden = saved.on_mac !== false;
   await refreshPanel();
 }
 
@@ -677,6 +714,19 @@ function rate(value) {
   if (!state.detail || value === state.detail.rating) return;
   saveFrame({ rating: value }, "frame-note");
 }
+
+function drawHeart(loved) {
+  const heart = $("d-fav");
+  heart.textContent = loved ? "♥" : "♡";
+  heart.classList.toggle("fav--on", Boolean(loved));
+  heart.setAttribute("aria-pressed", String(Boolean(loved)));
+}
+
+function toggleFavourite() {
+  if (!state.detail) return;
+  saveFrame({ favourite: !state.detail.favourite }, "frame-note");
+}
+$("d-fav").onclick = () => toggleFavourite();
 
 $("frame-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -757,6 +807,7 @@ document.addEventListener("keydown", (event) => {
   else if (event.key === "ArrowLeft") { step(state.detail?.neighbours.previous); event.preventDefault(); }
   else if (event.key === "ArrowRight") { step(state.detail?.neighbours.next); event.preventDefault(); }
   else if (/^[0-5]$/.test(event.key)) { rate(Number(event.key)); event.preventDefault(); }
+  else if (event.key === "f" || event.key === "F") { toggleFavourite(); event.preventDefault(); }
 });
 
 $("detail-close").onclick = () => closeDetail();

@@ -788,7 +788,7 @@ def test_a_decision_comes_back_with_the_running_tally(
     body = response.json()
     assert response.status_code == 200
     assert body["decision"] == {
-        "verdict": "keep", "rating": 4, "keep_raw": False, "decided": True,
+        "verdict": "keep", "rating": 4, "keep_raw": False, "favourite": False, "decided": True,
     }
     assert body["tally"]["keepers"] == 1
     assert body["tally"]["undecided"] == 1
@@ -837,7 +837,7 @@ def test_a_frame_left_on_the_card_is_not_imported_and_blocks_formatting(
         plan = client.get(f"/api/card/{scan_id}/import").json()
 
     assert body["decision"] == {
-        "verdict": "leave", "rating": 0, "keep_raw": False, "decided": True,
+        "verdict": "leave", "rating": 0, "keep_raw": False, "favourite": False, "decided": True,
     }
     assert body["tally"]["left"] == 1
     assert body["tally"]["keepers"] == 0
@@ -908,7 +908,7 @@ def test_progress_survives_the_app_being_killed(settings: Settings, card: Path) 
 
     cull = body["cull"]
     assert cull["decisions"]["0"] == {
-        "verdict": "keep", "rating": 4, "keep_raw": False, "decided": True,
+        "verdict": "keep", "rating": 4, "keep_raw": False, "favourite": False, "decided": True,
     }
     assert cull["decisions"]["1"]["verdict"] == "skip"
     assert cull["resumed"]["resumed"] == 2
@@ -1608,7 +1608,7 @@ def test_a_tile_carries_what_a_tile_draws_and_nothing_else(library: TestClient) 
 
     assert set(tile) == {
         "id", "name", "captured_at", "captured_at_inferred",
-        "rating", "has_raw", "location", "on_mac",
+        "rating", "has_raw", "location", "on_mac", "on_drive", "favourite",
     }
 
 
@@ -1896,7 +1896,7 @@ def test_the_detail_view_carries_everything_the_catalog_knows(
         # what the camera said
         "camera_model", "lens", "exposure", "f_number", "iso", "focal_length",
         # what a person said — the editable half
-        "rating", "location", "override", "people", "tags", "has_raw",
+        "rating", "favourite", "location", "override", "people", "tags", "has_raw",
         # what its outing says, and how much of it there is
         "session_id", "session_location", "session_photographs", "event",
         # the other store (D-1), and where this sits in the filter
@@ -3341,3 +3341,203 @@ def test_the_page_browses_by_month_by_range_and_by_day(library: TestClient) -> N
     # A heading wherever the day changes, carried across appended pages.
     assert "dayHeading" in script and "lastDay" in script
     assert ".grid__day" in _frontend("app.css")
+
+
+# ----------------------------------------------------------------------
+# Favourites, where a frame is, and Delete from card
+# ----------------------------------------------------------------------
+
+
+def test_a_heart_on_the_card_survives_a_restart(settings: Settings, card: Path) -> None:
+    with cull_client(settings, card, "DSCF0001.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        saved = decide(client, scan_id, 0, verdict="keep", favourite=True).json()
+        # A reject cannot be a favourite: the heart goes with the keep.
+        dropped = decide(client, scan_id, 0, verdict="skip", favourite=True).json()
+        decide(client, scan_id, 0, verdict="keep", favourite=True)
+
+    with client_for(settings) as second:
+        cull = second.get("/api/card").json()["cull"]
+
+    assert saved["decision"]["favourite"] is True
+    assert dropped["decision"]["favourite"] is False
+    assert cull["decisions"]["0"]["favourite"] is True
+
+
+def test_an_archived_frame_says_it_is_on_the_mac_and_the_drive_and_can_be_hearted(
+    settings: Settings, card: Path, backup_drive: Path
+) -> None:
+    settings = _archive_settings(settings, backup_drive)
+    put(card, "DSCF1029.JPG", fixtures.JPEG_WITHOUT_RAW)
+
+    with client_for(settings) as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        client.post(f"/api/card/{scan_id}/confirm")
+        _wait_for_confirm(client, scan_id)
+        mac_only = client.get("/api/card").json()["photos"][0]
+        client.post("/api/archive")
+        _wait_for_archive(client)
+        card_now = client.get("/api/card").json()
+        hearted = client.put(f"/api/card/{card_now['scan_id']}/photos/0/library",
+                             json={"favourite": True, "rating": 4})
+        tile = grid(client)["photos"][0]
+        favourites = client.get("/api/library/photos?favourite=true").json()
+
+    assert mac_only["on_mac"] is True and mac_only["on_drive"] is False
+    assert mac_only["deletable"] is False
+    assert mac_only["keep_reason"] == "Only on this Mac — archive it first"
+    frame = card_now["photos"][0]
+    assert frame["on_mac"] is True and frame["on_drive"] is True and frame["deletable"] is True
+    assert hearted.status_code == 200
+    assert hearted.json() == {"index": 0, "favourite": True, "rating": 4}
+    assert tile["favourite"] is True and tile["on_drive"] is True
+    assert favourites["total"] == 1
+    assert favourites["facets"]["favourite"][0]["selected"] is True
+    sidecar = settings.library_root / "2026" / "2026-01" / "DSCF1029.JPG.xmp"
+    assert "<xmp:Label>Favourite</xmp:Label>" in sidecar.read_text(encoding="utf-8")
+
+
+def test_a_new_frame_cannot_be_hearted_as_a_library_photo(
+    settings: Settings, card: Path
+) -> None:
+    with cull_client(settings, card, "DSCF0001.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        response = client.put(f"/api/card/{scan_id}/photos/0/library", json={"favourite": True})
+    assert response.status_code == 409
+
+
+@pytest.fixture
+def unlocked_card(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Delete from card makes the card writable first; here that is recorded
+    rather than done, since a synthetic card is a folder on this Mac's disk."""
+    made: list[Path] = []
+    monkeypatch.setattr(web_state, "make_writable", made.append)
+    return made
+
+
+def test_delete_from_card_is_dry_until_confirmed(
+    settings: Settings, card: Path, unlocked_card: list[Path]
+) -> None:
+    with cull_client(settings, card, "DSCF0001.JPG", "DSCF0002.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        decide(client, scan_id, 0, verdict="skip")
+        plan = client.post(f"/api/card/{scan_id}/delete", json={"indices": [0]})
+
+    assert plan.status_code == 200
+    body = plan.json()
+    assert body["dry_run"] is True and body["count"] == 1 and body["names"] == ["DSCF0001.JPG"]
+    assert (card / "DSCF0001.JPG").exists()
+    assert unlocked_card == []
+
+
+def test_delete_from_card_removes_a_rejected_frame_and_logs_it(
+    settings: Settings, card: Path, unlocked_card: list[Path]
+) -> None:
+    with cull_client(settings, card, "DSCF0001.JPG", "DSCF0002.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        decide(client, scan_id, 0, verdict="skip")
+        decide(client, scan_id, 1, verdict="leave")
+        done = client.post(f"/api/card/{scan_id}/delete",
+                           json={"indices": [0], "confirm": True}).json()
+
+    assert done["deleted"] == ["DSCF0001.JPG"] and done["failed"] == []
+    assert not (card / "DSCF0001.JPG").exists()
+    assert (card / "DSCF0002.JPG").exists()
+    assert unlocked_card == [card.parent]
+    # The page gets the card as it is now, with the decision it kept.
+    assert [p["name"] for p in done["card"]["photos"]] == ["DSCF0002.JPG"]
+    assert done["card"]["photos"][0]["stage"] == "leave"
+    log = (settings.state_dir / "card-deletions.jsonl").read_text(encoding="utf-8")
+    assert '"DSCF0001.JPG"' in log
+
+
+def test_delete_from_card_refuses_anything_not_safe_to_lose(
+    settings: Settings, card: Path, unlocked_card: list[Path]
+) -> None:
+    """Asked for a frame left on the card, or one not decided, the whole
+    request is refused, with each frame's reason — not quietly trimmed."""
+    with cull_client(settings, card, "DSCF0001.JPG", "DSCF0002.JPG", "DSCF0003.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        decide(client, scan_id, 0, verdict="skip")
+        decide(client, scan_id, 1, verdict="leave")
+        refused = client.post(f"/api/card/{scan_id}/delete",
+                              json={"indices": [0, 1, 2], "confirm": True})
+
+    assert refused.status_code == 409
+    reasons = {r["name"]: r["reason"] for r in refused.json()["refused"]}
+    assert reasons == {
+        "DSCF0002.JPG": "You chose to leave it on the card",
+        "DSCF0003.JPG": "Not decided yet",
+    }
+    assert all((card / name).exists() for name in ("DSCF0001.JPG", "DSCF0002.JPG", "DSCF0003.JPG"))
+    assert unlocked_card == []
+
+
+def test_a_locked_card_is_refused_with_what_to_do(
+    settings: Settings, card: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def locked(path: Path) -> None:
+        raise cards.CardError("The card is locked, so nothing can be deleted from it.")
+
+    monkeypatch.setattr(web_state, "make_writable", locked)
+    with cull_client(settings, card, "DSCF0001.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        decide(client, scan_id, 0, verdict="skip")
+        response = client.post(f"/api/card/{scan_id}/delete",
+                               json={"indices": [0], "confirm": True})
+
+    assert response.status_code == 409
+    assert "locked" in response.json()["detail"]
+    assert (card / "DSCF0001.JPG").exists()
+
+
+def test_a_frame_that_changed_since_the_scan_is_not_deleted(
+    settings: Settings, card: Path, unlocked_card: list[Path]
+) -> None:
+    with cull_client(settings, card, "DSCF0001.JPG") as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        decide(client, scan_id, 0, verdict="skip")
+        with (card / "DSCF0001.JPG").open("ab") as stream:
+            stream.write(b"more")
+        done = client.post(f"/api/card/{scan_id}/delete",
+                           json={"indices": [0], "confirm": True}).json()
+
+    assert done["deleted"] == []
+    assert done["failed"] == [
+        {"name": "DSCF0001.JPG", "reason": "changed since the card was scanned"}
+    ]
+    assert (card / "DSCF0001.JPG").exists()
+
+
+def test_a_frame_verified_on_the_archive_drive_can_be_deleted_from_the_card(
+    settings: Settings, card: Path, backup_drive: Path, unlocked_card: list[Path]
+) -> None:
+    settings = _archive_settings(settings, backup_drive)
+    put(card, "DSCF1029.JPG", fixtures.JPEG_WITHOUT_RAW)
+
+    with client_for(settings) as client:
+        scan_id = client.get("/api/card").json()["scan_id"]
+        client.post(f"/api/card/{scan_id}/confirm")
+        _wait_for_confirm(client, scan_id)
+        refused = client.post(f"/api/card/{scan_id}/delete",
+                              json={"indices": [0], "confirm": True})
+        client.post("/api/archive")
+        _wait_for_archive(client)
+        scan_id = client.get("/api/card").json()["scan_id"]
+        done = client.post(f"/api/card/{scan_id}/delete",
+                           json={"indices": [0], "confirm": True})
+
+    assert refused.status_code == 409
+    assert done.status_code == 200 and done.json()["deleted"] == ["DSCF1029.JPG"]
+    assert not (card / "DSCF1029.JPG").exists()
+    # The library's copy is untouched.
+    assert (settings.library_root / "2026" / "2026-01" / "DSCF1029.JPG").exists()
+
+
+def test_the_pages_are_revalidated_too(settings: Settings, card: Path) -> None:
+    """An old page running a new script draws nothing, so the pages are
+    no-cache like the scripts are."""
+    put(card, "DSCF0001.JPG", fixtures.BURST_FIRST)
+    with client_for(settings) as client:
+        assert client.get("/").headers["cache-control"] == "no-cache"
+        assert client.get("/library").headers["cache-control"] == "no-cache"

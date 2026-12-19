@@ -222,7 +222,7 @@ class PhotoRepository(_Repository):
         "raw_path", "captured_at", "captured_at_inferred", "imported_at",
         "width", "height", "camera_model", "lens", "exposure", "f_number",
         "iso", "focal_length", "orientation", "rating", "session_id",
-        "on_mac", "keep_on_mac",
+        "on_mac", "keep_on_mac", "favourite",
     )
 
     @classmethod
@@ -243,8 +243,8 @@ class PhotoRepository(_Repository):
                 content_hash, library_path, original_name, has_raw, raw_path,
                 captured_at, captured_at_inferred, imported_at, width, height,
                 camera_model, lens, exposure, f_number, iso, focal_length,
-                orientation, rating, session_id, on_mac, keep_on_mac
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                orientation, rating, session_id, on_mac, keep_on_mac, favourite
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 photo.content_hash,
@@ -268,6 +268,7 @@ class PhotoRepository(_Repository):
                 photo.session_id,
                 int(photo.on_mac),
                 _flag(photo.keep_on_mac),
+                int(photo.favourite),
             ),
         )
         return replace(photo, id=cursor.lastrowid)
@@ -284,7 +285,7 @@ class PhotoRepository(_Repository):
                 captured_at_inferred = ?, imported_at = ?, width = ?, height = ?,
                 camera_model = ?, lens = ?, exposure = ?, f_number = ?, iso = ?,
                 focal_length = ?, orientation = ?, rating = ?, session_id = ?,
-                on_mac = ?, keep_on_mac = ?
+                on_mac = ?, keep_on_mac = ?, favourite = ?
             WHERE id = ?
             """,
             (
@@ -309,6 +310,7 @@ class PhotoRepository(_Repository):
                 photo.session_id,
                 int(photo.on_mac),
                 _flag(photo.keep_on_mac),
+                int(photo.favourite),
                 photo.id,
             ),
         )
@@ -509,6 +511,7 @@ class PhotoRepository(_Repository):
             session_id=row["session_id"],
             on_mac=bool(row["on_mac"]),
             keep_on_mac=None if row["keep_on_mac"] is None else bool(row["keep_on_mac"]),
+            favourite=bool(row["favourite"]),
         )
 
 

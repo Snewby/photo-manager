@@ -400,3 +400,35 @@ def test_exiv2_finds_nothing_unexpected_in_an_empty_sidecar(photo: Path, pyexiv2
 
     with pyexiv2.Image(str(sidecar_path(photo))) as image:
         assert image.read_xmp() == {"Xmp.xmp.Rating": "0"}
+
+
+# ----------------------------------------------------------------------
+# The heart (xmp:Label)
+# ----------------------------------------------------------------------
+
+
+def test_a_favourite_is_written_as_a_label_and_read_back(tmp_path: Path) -> None:
+    photo = tmp_path / "DSCF0001.jpg"
+    written = write_sidecar(photo, Sidecar(rating=3, favourite=True))
+    assert "<xmp:Label>Favourite</xmp:Label>" in written.read_text(encoding="utf-8")
+    assert read_sidecar(photo) == Sidecar(rating=3, favourite=True)
+
+    write_sidecar(photo, Sidecar(rating=3, favourite=False))
+    assert "Label" not in sidecar_path(photo).read_text(encoding="utf-8")
+    assert read_sidecar(photo) == Sidecar(rating=3)
+
+
+def test_unhearting_leaves_another_application_s_label_alone(tmp_path: Path) -> None:
+    """xmp:Label is shared — Lightroom's colour labels live there — so this
+    app only clears it when it says what this app put there."""
+    photo = tmp_path / "DSCF0002.jpg"
+    foreign = render_xmp(Sidecar()).replace(
+        "<xmp:Rating>0</xmp:Rating>", "<xmp:Rating>0</xmp:Rating><xmp:Label>Red</xmp:Label>"
+    )
+    sidecar_path(photo).write_text(foreign, encoding="utf-8")
+
+    write_sidecar(photo, Sidecar(rating=2))
+
+    text = sidecar_path(photo).read_text(encoding="utf-8")
+    assert "<xmp:Label>Red</xmp:Label>" in text
+    assert read_sidecar(photo).favourite is False

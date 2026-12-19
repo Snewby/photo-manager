@@ -5,7 +5,9 @@ the read-only remount all need them, and none of those should import another
 for the sake of a subprocess call. Nothing here runs on Windows; every caller
 checks the platform first.
 
-None of these write to a volume. ``remount_read_only`` changes how macOS has
+None of these write to a volume except ``remount_read_write``, which exists for
+one thing: *Delete from card*, the only time this app writes to a card, which
+puts it back read-only straight after. ``remount_read_only`` changes how macOS has
 the card mounted — it unmounts it and mounts it again read-only — which is the
 opposite of a write: it is what stops macOS adding ``.fseventsd`` and ``._*``
 files to it.
@@ -16,9 +18,13 @@ from __future__ import annotations
 import os
 import plistlib
 import subprocess
+import time
 from pathlib import Path
 
-__all__ = ["DiskutilError", "diskutil_info", "eject", "mount_point", "remount_read_only"]
+__all__ = [
+    "DiskutilError", "diskutil_info", "eject", "mount_point", "remount_read_only",
+    "remount_read_write",
+]
 
 
 class DiskutilError(RuntimeError):
@@ -34,10 +40,14 @@ def mount_point(path: str | Path) -> Path:
 
 
 def diskutil_info(path: str | Path) -> dict | None:
-    """``diskutil info`` for the volume *path* is on, or None."""
+    """``diskutil info`` for the volume *path* is on, or None.
+
+    A device (``/dev/disk4s1``) is asked about as itself: walking up from it
+    would find ``/dev``, which is a mount point too, and the wrong answer."""
+    target = str(path) if str(path).startswith("/dev/") else str(mount_point(path))
     try:
         result = subprocess.run(
-            ["diskutil", "info", "-plist", str(mount_point(path))],
+            ["diskutil", "info", "-plist", target],
             capture_output=True, timeout=15, check=True,
         )
         return plistlib.loads(result.stdout)
@@ -59,10 +69,23 @@ def remount_read_only(path: str | Path) -> Path:
     device = f"/dev/{info['DeviceIdentifier']}"
     _run(["diskutil", "unmount", str(mount_point(path))])
     _run(["diskutil", "mount", "readOnly", device])
-    remounted = diskutil_info(device)
-    if not remounted or not remounted.get("MountPoint"):
-        raise DiskutilError(f"{device} was unmounted but did not mount again.")
-    return Path(remounted["MountPoint"])
+    return _mounted(device)
+
+
+def remount_read_write(path: str | Path) -> Path:
+    """Unmount the volume *path* is on and mount it again, writable.
+
+    A card whose lock switch is on still comes back read-only: macOS honours
+    the switch (when the reader passes it on), and this does not try to argue.
+    The caller checks the mount afterwards rather than trusting this call.
+    """
+    info = diskutil_info(path)
+    if not info or not info.get("DeviceIdentifier"):
+        raise DiskutilError(f"diskutil cannot say which disk {path} is on.")
+    device = f"/dev/{info['DeviceIdentifier']}"
+    _run(["diskutil", "unmount", str(mount_point(path))])
+    _run(["diskutil", "mount", device])
+    return _mounted(device)
 
 
 def eject(path: str | Path) -> None:
@@ -72,6 +95,24 @@ def eject(path: str | Path) -> None:
     can be pulled out. It writes nothing to the volume.
     """
     _run(["diskutil", "eject", str(mount_point(path))])
+
+
+def _mounted(device: str, *, seconds: float = 10.0) -> Path:
+    """Where *device* is mounted, waiting for macOS to say so.
+
+    ``diskutil mount`` returns before ``diskutil info`` reports the mount
+    point — FAT and exFAT are mounted through FSKit, which finishes a moment
+    later — so asking once straight away can find nothing on a volume that is
+    about to be there.
+    """
+    deadline = time.monotonic() + seconds
+    while True:
+        info = diskutil_info(device)
+        if info and info.get("MountPoint"):
+            return Path(info["MountPoint"])
+        if time.monotonic() >= deadline:
+            raise DiskutilError(f"{device} was unmounted but did not mount again.")
+        time.sleep(0.25)
 
 
 def _run(command: list[str]) -> None:

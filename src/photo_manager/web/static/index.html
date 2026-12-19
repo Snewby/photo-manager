@@ -42,7 +42,7 @@
       <span class="steps__num">4</span><span class="steps__name">Tag</span>
       <span class="steps__state"></span></button></li>
     <li><button type="button" class="steps__item" data-step="format">
-      <span class="steps__num">5</span><span class="steps__name">Format card</span>
+      <span class="steps__num">5</span><span class="steps__name">Clean up card</span>
       <span class="steps__state"></span></button></li>
   </ol>
 </nav>
@@ -59,6 +59,13 @@
       <div class="toggle" role="group" aria-label="View">
         <button id="view-one" type="button" class="toggle__option" aria-pressed="true">One at a time</button>
         <button id="view-grid" type="button" class="toggle__option" aria-pressed="false">Grid</button>
+      </div>
+      <!-- Which frames One at a time walks through: the ones still to decide,
+           or everything on the card, imported ones included. Only offered
+           when the card holds both. -->
+      <div id="scope" class="toggle" role="group" aria-label="Which photos" hidden>
+        <button id="scope-new" type="button" class="toggle__option" aria-pressed="true">New</button>
+        <button id="scope-all" type="button" class="toggle__option" aria-pressed="false">Whole card</button>
       </div>
       <span id="tally" class="bar__tally"></span>
       <button type="button" class="button step__continue" data-next="import">Continue to Import</button>
@@ -80,11 +87,14 @@
         <p id="stage-message" class="stage__message"></p>
       </main>
       <footer class="verdict">
+        <button id="fav" type="button" class="fav" aria-pressed="false"
+                title="Favourite (F)" aria-label="Favourite">♡</button>
         <span id="verdict-chip" class="verdict__chip">undecided</span>
         <span id="rating" class="verdict__rating" title="0-5 (FR-4.2)"></span>
         <span id="raw-chip" class="verdict__raw" hidden>+ RAW</span>
         <span id="meaning" class="verdict__meaning"></span>
         <div class="bar__spacer"></div>
+        <span id="where" class="where"></span>
         <span id="progress" class="verdict__progress"></span>
       </footer>
       <!-- Always on screen. A key you have to remember is a key you have to
@@ -92,7 +102,8 @@
       <nav class="keys" aria-label="Keys">
         <span><kbd>K</kbd> import to Mac</span>
         <span><kbd>L</kbd> leave on card</span>
-        <span><kbd>X</kbd> reject</span>
+        <span><kbd>X</kbd> reject — delete from card</span>
+        <span><kbd>F</kbd> ♥ favourite</span>
         <span><kbd>1</kbd>–<kbd>5</kbd> keep + stars</span>
         <span><kbd>0</kbd> keep, no stars</span>
         <span><kbd>R</kbd> also keep RAW</span>
@@ -168,40 +179,48 @@
         <p id="tag-lede" class="step__lede"></p>
       </div>
       <button id="tag-skip" type="button" class="button button--quiet">Skip for now</button>
-      <button type="button" class="button step__continue" data-next="format">Continue to Format card</button>
+      <button type="button" class="button step__continue" data-next="format">Continue to Clean up card</button>
     </div>
     <div class="step__body" id="tag-body"></div>
   </section>
 
-  <!-- 5. Format card: is anything on this card still only on this card? -->
+  <!-- 5. Clean up card: choose what to delete from the card, then eject. -->
   <section class="step" data-panel="format" hidden>
     <div class="step__head">
       <div class="step__intro">
-        <h2 class="step__title">Format card</h2>
+        <h2 class="step__title">Clean up card</h2>
         <p id="format-lede" class="step__lede"></p>
       </div>
+      <button id="eject" type="button" class="button">Eject card</button>
     </div>
     <div class="step__body">
-      <!-- Where every frame has got to, and whether the card can be
-           formatted. Nothing in this app deletes from the card; formatting
-           it in the camera is the only thing that does. -->
-      <div id="lifecycle" class="lifecycle">
-        <div class="lifecycle__chips">
-          <span class="chip chip--stage-undecided"><b id="stage-undecided">0</b> undecided</span>
-          <span class="chip chip--stage-keep"><b id="stage-keep">0</b> keep — to import</span>
-          <span class="chip chip--stage-skip"><b id="stage-skip">0</b> rejected</span>
-          <span class="chip chip--stage-leave"><b id="stage-leave">0</b> left on card</span>
-          <span class="chip chip--stage-likely-in-library"><b id="stage-likely-in-library">0</b> in library?</span>
-          <span class="chip chip--stage-in-library"><b id="stage-in-library">0</b> <span data-archive-label="on the Mac, not on the archive drive yet">in library, not backed up</span></span>
-          <span class="chip chip--stage-backed-up"><b id="stage-backed-up">0</b> <span data-archive-label="on the archive drive">backed up</span></span>
-        </div>
-        <p id="format-note" class="lifecycle__format"></p>
+      <!-- Hidden counts, kept so the lifecycle numbers have somewhere to go. -->
+      <div id="lifecycle" class="lifecycle" hidden>
+        <span id="stage-undecided"></span><span id="stage-keep"></span>
+        <span id="stage-skip"></span><span id="stage-leave"></span>
+        <span id="stage-likely-in-library"></span><span id="stage-in-library"></span>
+        <span id="stage-backed-up"></span>
       </div>
       <ul id="format-summary" class="summary-list"></ul>
-      <div id="eject-row" class="importer__row" hidden>
-        <button id="eject" type="button" class="button button--go">Eject card</button>
-        <span id="eject-note" class="importer__note"></span>
+      <p id="eject-note" class="importer__note"></p>
+
+      <div id="clean-result" class="notice" hidden></div>
+
+      <!-- The selection. Only frames that are safe to lose can be ticked:
+           rejected ones, and ones verified on the archive drive. Every other
+           tile says why it has to stay. -->
+      <div class="cleanbar">
+        <span class="cleanbar__label">Select</span>
+        <button id="pick-rejected" type="button" class="button button--quiet">Rejected</button>
+        <button id="pick-safe" type="button" class="button button--quiet">Everything safe to delete</button>
+        <button id="pick-none" type="button" class="button button--quiet">None</button>
+        <div class="bar__spacer"></div>
+        <span id="clean-count" class="cleanbar__count"></span>
+        <button id="clean-go" type="button" class="button button--danger" disabled>Delete from card</button>
       </div>
+      <p class="cleanbar__hint">Click a photo to tick or untick it; shift-click to tick a run.
+        Greyed photos can't be deleted yet — each one says why.</p>
+      <div id="clean-grid" class="grid grid--clean"></div>
     </div>
   </section>
 </div>
@@ -212,7 +231,8 @@
   <dl>
     <dt>K</dt><dd>keep, and move on — it is imported to the Mac</dd>
     <dt>L</dt><dd>leave it on the card, and move on</dd>
-    <dt>X</dt><dd>reject, and move on — fine to lose when the card is formatted</dd>
+    <dt>X</dt><dd>reject, and move on — it is ticked to delete at Clean up card</dd>
+    <dt>F</dt><dd>favourite (♥) — on or off; works on imported photos too</dd>
     <dt>1 – 5</dt><dd>keep at that rating, and move on</dd>
     <dt>0</dt><dd>keep, no rating, and move on</dd>
     <dt>R</dt><dd>also keep the RAF for this frame</dd>
@@ -223,10 +243,11 @@
   <p class="help__note">
     Nothing is copied or deleted while you review. <b>Keep</b> marks a frame
     to be copied to the Mac at the Import step; <b>leave</b> and <b>reject</b>
-    both leave it out of the import, but only a reject is fine to lose — the
-    Format card step warns before formatting would lose a frame you chose to
-    leave. Nothing in this app ever deletes from the card. Decisions are saved
-    as you make them and are still there after a restart.
+    both leave it out of the import, but only a reject is fine to lose. The
+    last step, <b>Clean up card</b>, is the only place anything is deleted from
+    the card — just the photos you tick there, and only ones you rejected or
+    that are safely on the archive drive. Decisions are saved as you make them
+    and are still there after a restart.
   </p>
 </aside>
 
@@ -237,11 +258,25 @@
       <img class="tile__image" alt="" loading="lazy" decoding="async">
       <span class="tile__badge"></span>
       <span class="tile__raw" hidden>RAW</span>
+      <span class="tile__fav" hidden title="Favourite">♥</span>
+      <span class="tile__check" aria-hidden="true"></span>
     </div>
     </a>
-    <figcaption class="tile__caption"></figcaption>
+    <figcaption class="tile__caption"><span class="tile__name"></span><span class="tile__where"></span></figcaption>
   </figure>
 </template>
+
+<!-- The last word before anything is deleted from the card. -->
+<dialog id="confirm-delete" class="confirm">
+  <h2 id="confirm-title" class="confirm__title"></h2>
+  <div id="confirm-strip" class="confirm__strip"></div>
+  <ul id="confirm-list" class="summary-list"></ul>
+  <p class="confirm__warn">This can't be undone: a memory card has no Trash.</p>
+  <div class="confirm__actions">
+    <button id="confirm-cancel" type="button" class="button">Cancel</button>
+    <button id="confirm-go" type="button" class="button button--danger"></button>
+  </div>
+</dialog>
 
 <script src="/static/strip.js"></script>
 <script src="/static/totag.js"></script>

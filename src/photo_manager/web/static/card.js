@@ -1,4 +1,4 @@
-/* The card workflow: Review → Import → Archive → Tag → Format card.
+/* The card workflow: Review → Import → Archive → Tag → Clean up card.
  *
  * Vanilla, no build step. One fetch of /api/card describes the whole card,
  * including which steps are done — the server works that out from what it
@@ -29,6 +29,20 @@
 
 'use strict';
 
+/* A page the browser kept from before an update, running this newer script,
+ * would find none of what the script looks for and draw nothing. A reload
+ * always asks the server for the page again, so one is enough — and only
+ * one, so a real fault cannot loop. */
+if (!document.getElementById('scope-new')) {
+  const key = 'pm.reloadedForUpdate';
+  if (!sessionStorage.getItem(key)) {
+    sessionStorage.setItem(key, '1');
+    location.reload();
+  }
+} else {
+  sessionStorage.removeItem('pm.reloadedForUpdate');
+}
+
 const STEPS = ['review', 'import', 'archive', 'tag', 'format'];
 
 const DEDUP = {
@@ -54,11 +68,11 @@ const STAGE = {
   'keep': { badge: 'import', title: 'Kept. It is copied to the Mac at the Import step.' },
   'skip': {
     badge: 'reject',
-    title: 'Rejected: it will not be imported, and it is fine to lose when the card is formatted in the camera.',
+    title: 'Rejected: it will not be imported, and it is ticked to delete at Clean up card.',
   },
   'leave': {
     badge: 'leave on card',
-    title: 'Left on the card: not imported. Formatting the card would lose it, so the card is not safe to format.',
+    title: 'Left on the card: not imported, and not deleted at Clean up card.',
   },
   'likely-in-library': {
     badge: 'in library?',
@@ -72,8 +86,8 @@ const STAGE = {
 const MEANING = {
   undecided: 'Not decided yet — K to import it, L to leave it on the card, X to reject it.',
   keep: 'Will be copied to the Mac at the Import step.',
-  skip: 'Rejected: not imported, and fine to lose when the card is formatted. Nothing here deletes from the card.',
-  leave: 'Left on the card: not imported, and Format card warns before formatting would lose it.',
+  skip: 'Rejected: not imported. It is ticked to delete from the card at Clean up card.',
+  leave: 'Left on the card: not imported, and never deleted from it here.',
 };
 
 /* "skip" is the word in the decision file, kept so old files stay valid;
@@ -88,6 +102,10 @@ const state = {
   scanId: null,
   step: null,          // the step on screen
   view: 'one',         // the Review step's view: 'one' or 'grid'
+  scope: null,         // what One at a time walks: 'new' (to decide) or 'all' (whole card)
+  selected: new Set(), // Clean up card: indices ticked to delete
+  selectedFor: null,   // the scan that selection was made on
+  lastPicked: null,    // for shift-click
   photos: [],
   order: [],
   decisions: {},
@@ -148,6 +166,7 @@ function render(card) {
   el('steps').hidden = false;
   el('panels').hidden = false;
 
+  const firstLoad = state.scanId === null;
   const newScan = state.scanId !== card.scan_id;
   state.scanId = card.scan_id;
   state.photos = card.photos;
@@ -162,7 +181,7 @@ function render(card) {
 
   renderLifecycle(card.lifecycle);
   renderRail();
-  renderReview(newScan);
+  renderReview(newScan, firstLoad);
   renderImport(card.cull.tally, card.cull.import);
   renderConfirm(card.confirm, card.counts.dedup);
   renderFormat();
@@ -219,12 +238,15 @@ function renderRail() {
     const key = item.dataset.step;
     const step = stepOf(key);
     const skipped = key === 'tag' && !step.done && tagSkipped();
-    item.classList.toggle('steps__item--done', step.done);
+    // Before the card is reviewed, "nothing to import" is not "imported":
+    // the later steps are only ticked once there is something they did.
+    const waiting = key !== 'review' && key !== 'format' && !stepOf('review').done && !step.count;
+    item.classList.toggle('steps__item--done', step.done && !waiting);
     item.classList.toggle('steps__item--skipped', skipped);
     item.classList.toggle('steps__item--attention', key === needs);
     item.classList.toggle('steps__item--on', key === state.step);
     item.setAttribute('aria-current', key === state.step ? 'step' : 'false');
-    item.querySelector('.steps__state').textContent = railNote(key, step, skipped);
+    item.querySelector('.steps__state').textContent = waiting ? '' : railNote(key, step, skipped);
   }
   // Continue is the primary button once a step's own work is done.
   for (const button of document.querySelectorAll('.step__continue')) {
@@ -234,6 +256,10 @@ function renderRail() {
 }
 
 function railNote(key, step, skipped) {
+  if (key === 'format') {
+    const n = deletableCount();
+    return n ? `${n} can go` : '';
+  }
   if (step.done) return '✓';
   if (skipped) return 'skipped';
   if (!step.count) return '';
@@ -288,20 +314,53 @@ function showStatus(status, message) {
 
 // ------------------------------------------------------------- 1. Review
 
-function renderReview(newScan) {
-  const undecided = state.order.filter((i) => !(state.decisions[String(i)] || {}).decided).length;
-  el('review-lede').textContent = state.order.length === 0
-    ? 'Nothing to review — every photograph on this card is already in the library.'
-    : `${state.order.length} new on this card · ${undecided} still to decide. `
-      + 'Import to Mac, leave on the card, or reject.';
+function renderReview(newScan, firstLoad) {
+  renderReviewLede();
   renderTally(state.card.cull.tally);
   renderGrid();
   if (newScan) {
-    showResumed(state.card.cull.resumed, state.card.cull.resume_at);
-    state.position = startPosition(state.card.cull.resume_at);
+    if (firstLoad) showResumed(state.card.cull.resumed, state.card.cull.resume_at);
+    // A card with nothing new on it is still worth going through: open on
+    // the whole card rather than on an empty "nothing to review".
+    const imported = state.photos.length - state.order.length;
+    if (state.scope === null || !state.order.length) state.scope = state.order.length ? 'new' : 'all';
+    el('scope').hidden = !(state.order.length && imported);
+    el('scope-new').textContent = `New (${state.order.length})`;
+    el('scope-all').textContent = `Whole card (${state.photos.length})`;
+    state.position = firstLoad || state.lastIndex === undefined || !walk().includes(state.lastIndex)
+      ? startPosition(state.card.cull.resume_at)
+      : walk().indexOf(state.lastIndex);
   }
   if (state.step === 'review') showReview();
 }
+
+function renderReviewLede() {
+  const undecided = state.order.filter((i) => !(state.decisions[String(i)] || {}).decided).length;
+  const imported = state.photos.length - state.order.length;
+  el('review-lede').textContent = state.order.length === 0
+    ? `All ${state.photos.length} photographs on this card are already in the library. `
+      + 'Look through them, ♥ favourites, or go on to Clean up card.'
+    : `${state.order.length} new on this card · ${undecided} still to decide`
+      + (imported ? ` · ${imported} already imported` : '')
+      + '. Import to Mac, leave on the card, or reject.';
+}
+
+/** The frames One at a time walks through, as indices into state.photos. */
+function walk() {
+  return state.scope === 'all' ? state.photos.map((photo) => photo.index) : state.order;
+}
+
+function offered(index) { return state.order.includes(index); }
+
+function setScope(scope) {
+  const keep = currentIndex();
+  state.scope = scope;
+  const at = walk().indexOf(keep);
+  state.position = at >= 0 ? at : 0;
+  showReview();
+}
+el('scope-new').addEventListener('click', () => setScope('new'));
+el('scope-all').addEventListener('click', () => setScope('all'));
 
 function showReview() {
   el('review-one').hidden = state.view !== 'one';
@@ -325,11 +384,11 @@ el('view-grid').addEventListener('click', () => setView('grid'));
 function startPosition(resumeAt) {
   const wanted = new URLSearchParams(window.location.search).get('start');
   if (wanted) {
-    const at = state.order.findIndex((index) => state.photos[index].name === wanted);
+    const at = walk().findIndex((index) => state.photos[index].name === wanted);
     if (at >= 0) return at;
   }
   if (resumeAt !== null && resumeAt !== undefined) {
-    const at = state.order.indexOf(resumeAt);
+    const at = walk().indexOf(resumeAt);
     if (at >= 0) return at;
   }
   return 0;
@@ -358,7 +417,7 @@ function showResumed(resumed, resumeAt) {
   el('resumed').textContent = parts.join(' ');
 }
 
-function currentIndex() { return state.order[state.position]; }
+function currentIndex() { return walk()[state.position]; }
 
 function currentDecision() {
   return state.decisions[String(currentIndex())]
@@ -367,14 +426,16 @@ function currentDecision() {
 
 function show() {
   const image = el('preview');
-  if (!state.order.length) {
+  el('scope-new').setAttribute('aria-pressed', String(state.scope === 'new'));
+  el('scope-all').setAttribute('aria-pressed', String(state.scope === 'all'));
+  if (!walk().length) {
     image.hidden = true;
-    el('stage-message').textContent =
-      'Nothing to review — every photograph on this card is already in the library.';
+    el('stage-message').textContent = 'There are no photographs on this card.';
     el('position').textContent = '—';
     el('filename').textContent = '';
     return;
   }
+  state.lastIndex = currentIndex();
   const index = currentIndex();
   const photo = state.photos[index];
   image.hidden = false;
@@ -391,14 +452,37 @@ function show() {
   };
   el('stage-message').textContent = '';
   el('filename').textContent = photo.name;
-  el('position').textContent = `${state.position + 1} / ${state.order.length}`;
+  el('position').textContent = `${state.position + 1} / ${walk().length}`;
   renderVerdict();
 }
 
 function renderVerdict() {
-  if (!state.order.length) return;
+  if (!walk().length) return;
   const decision = currentDecision();
   const photo = state.photos[currentIndex()];
+  const fav = el('fav');
+  const loved = favourite(photo);
+  fav.textContent = loved ? '♥' : '♡';
+  fav.setAttribute('aria-pressed', String(loved));
+  fav.classList.toggle('fav--on', loved);
+  drawWhere(el('where'), photo);
+
+  if (!offered(photo.index)) {
+    // Already in the library: nothing to decide, but still a photograph you
+    // can look at, love and rate — those go to the library photo itself.
+    const stage = STAGE[photo.stage] || { badge: photo.stage };
+    const chip = el('verdict-chip');
+    chip.textContent = stage.badge;
+    chip.className = `verdict__chip verdict__chip--${photo.stage}`;
+    const stars = photo.rating || 0;
+    el('rating').textContent = photo.photo_id ? '★'.repeat(stars) + '☆'.repeat(5 - stars) : '';
+    el('raw-chip').hidden = true;
+    el('meaning').textContent = photo.photo_id
+      ? 'Already imported. F for ♥, 1–5 to rate — saved to the library photo.'
+      : 'In the library by filename; the Import step confirms it.';
+    el('progress').textContent = progressText();
+    return;
+  }
 
   const chip = el('verdict-chip');
   chip.textContent = VERDICT_LABEL[decision.verdict] || decision.verdict;
@@ -413,11 +497,45 @@ function renderVerdict() {
   raw.textContent = photo.has_raw ? '+ RAF' : '+ RAF (none on card)';
 
   el('meaning').textContent = MEANING[decision.verdict] || '';
+  el('progress').textContent = progressText();
+}
 
-  const decided = state.order.filter(
-    (index) => (state.decisions[String(index)] || {}).decided,
-  ).length;
-  el('progress').textContent = `${decided} of ${state.order.length} decided`;
+function decidedCount() {
+  return state.order.filter((index) => (state.decisions[String(index)] || {}).decided).length;
+}
+
+function progressText() {
+  return state.order.length ? `${decidedCount()} of ${state.order.length} decided` : '';
+}
+
+/** Hearted: the decision's heart for a new frame, the library's for an imported one. */
+function favourite(photo) {
+  if (offered(photo.index)) return Boolean((state.decisions[String(photo.index)] || {}).favourite);
+  return Boolean(photo.favourite);
+}
+
+/* Where a photograph is besides the card, said the same way on every tile
+ * and under the big picture: the Mac and the drive, each lit or not. */
+function driveName() { return state.card.drive || (state.archive ? 'Drive' : 'Backup'); }
+
+function drawWhere(node, photo) {
+  node.replaceChildren();
+  const pill = (text, kind, title) => {
+    const span = document.createElement('span');
+    span.className = `loc loc--${kind}`;
+    span.textContent = text;
+    span.title = title;
+    node.append(span);
+  };
+  if (!photo.photo_id) {
+    pill('Only on card', 'card', 'Not on this Mac or the drive yet.');
+    return;
+  }
+  const drive = driveName();
+  pill(photo.on_mac ? '✓ Mac' : '✗ Mac', photo.on_mac ? 'on' : 'off',
+    photo.on_mac ? 'On this Mac.' : 'Not on this Mac (freed up).');
+  pill(`${photo.on_drive ? '✓' : '✗'} ${drive}`, photo.on_drive ? 'on' : 'off',
+    photo.on_drive ? `Copied to ${drive} and verified.` : `Not on ${drive} yet.`);
 }
 
 function renderTally(tally) {
@@ -439,7 +557,7 @@ function renderTally(tally) {
   }
 }
 
-function decide(verdict, { rating, keepRaw } = {}) {
+function decide(verdict, { rating, keepRaw, fav } = {}) {
   const index = currentIndex();
   const previous = state.decisions[String(index)];
   const current = currentDecision();
@@ -448,6 +566,7 @@ function decide(verdict, { rating, keepRaw } = {}) {
     verdict,
     rating: verdict === 'keep' ? (rating ?? current.rating) : 0,
     keep_raw: verdict === 'keep' ? (keepRaw ?? current.keep_raw) : false,
+    favourite: verdict === 'keep' ? (fav ?? Boolean(current.favourite)) : false,
     decided: verdict !== 'undecided',
   };
   state.decisions[String(index)] = decision;
@@ -465,11 +584,13 @@ function send(index, decision, previous) {
           verdict: decision.verdict,
           rating: decision.rating,
           keep_raw: decision.keep_raw,
+          favourite: decision.favourite,
         }),
       });
       state.decisions[String(index)] = body.decision;
       state.card.cull.tally = body.tally;
       renderTally(body.tally);
+      renderImportLede();
       reflect(index, body.decision);
       if (index === currentIndex()) renderVerdict();
     } catch (error) {
@@ -497,11 +618,65 @@ function reflect(index, decision) {
     (p) => p.stage === 'keep' || p.stage === 'likely-in-library',
   ).length;
   importing.done = importing.count === 0 && state.card.cull.import.status !== 'running';
+  photo.deletable = photo.stage === 'skip';
+  photo.keep_reason = photo.deletable ? null : KEEP_REASON[photo.stage] || null;
+  state.selected.delete(photo.index);
+  if (photo.deletable && state.selectedFor === state.scanId) state.selected.add(photo.index);
   renderRail();
   drawTile(photo);
-  el('review-lede').textContent =
-    `${state.order.length} new on this card · ${undecided} still to decide. `
-    + 'Import to Mac, leave on the card, or reject.';
+  renderReviewLede();
+}
+
+const KEEP_REASON = {
+  undecided: 'Not decided yet',
+  keep: 'Kept — import it first',
+  leave: 'You chose to leave it on the card',
+};
+
+/* The heart and the stars on a frame already in the library go to the
+ * library photograph, catalog and sidecar, like the Library's own. */
+async function editLibrary(photo, body) {
+  const before = { favourite: photo.favourite, rating: photo.rating };
+  Object.assign(photo, body);
+  if (photo.index === currentIndex()) renderVerdict();
+  drawTile(photo);
+  try {
+    const saved = await api(`/api/card/${state.scanId}/photos/${photo.index}/library`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    photo.favourite = saved.favourite;
+    photo.rating = saved.rating;
+  } catch (error) {
+    Object.assign(photo, before);
+    fail(error, photo.name);
+  }
+  if (photo.index === currentIndex()) renderVerdict();
+  drawTile(photo);
+}
+
+function toggleFavourite() {
+  if (!walk().length) return;
+  const photo = state.photos[currentIndex()];
+  if (offered(photo.index)) {
+    // A favourite is one you want, so hearting an undecided or rejected frame
+    // keeps it; unhearting leaves the verdict alone.
+    const current = currentDecision();
+    const loved = !current.favourite;
+    decide(loved ? 'keep' : current.verdict, { fav: loved });
+  } else if (photo.photo_id) {
+    editLibrary(photo, { favourite: !photo.favourite });
+  } else {
+    hint('Import this one first — its heart goes on the library photo.');
+  }
+}
+el('fav').addEventListener('click', toggleFavourite);
+
+function hint(text) {
+  el('stage-message').textContent = text;
+  clearTimeout(hint.timer);
+  hint.timer = setTimeout(() => { el('stage-message').textContent = ''; }, 3000);
 }
 
 function fail(error, name) {
@@ -514,17 +689,20 @@ function fail(error, name) {
 
 function move(step) {
   const next = state.position + step;
-  if (next < 0 || next >= state.order.length) return;
+  if (next < 0 || next >= walk().length) return;
   state.position = next;
   show();
 }
 
 function advance() {
-  if (state.position + 1 >= state.order.length) {
+  if (state.position + 1 >= walk().length) {
     renderVerdict();
-    el('stage-message').textContent = stepOf('review').done
-      ? 'That was the last frame. Continue to Import when you are ready.'
-      : 'That was the last frame on the card. Some earlier ones are still undecided.';
+    // Counted here, from the decisions just made, not from the step rail:
+    // the rail only catches up when the last save comes back.
+    const left = state.order.length - decidedCount();
+    hint(left === 0
+      ? 'That was the last one — everything is decided. Continue to Import when you are ready.'
+      : `That was the last one. ${left} earlier ${left === 1 ? 'frame is' : 'frames are'} still undecided.`);
     return;
   }
   move(1);
@@ -542,13 +720,34 @@ window.addEventListener('keydown', (event) => {
     event.preventDefault();
     return;
   }
-  if (state.step !== 'review' || !state.order.length) return;
+  if (state.step !== 'review' || !walk().length) return;
   if (key === 'g' || key === 'G') {
     setView(state.view === 'one' ? 'grid' : 'one');
     event.preventDefault();
     return;
   }
   if (state.view !== 'one') return;
+
+  if (key === 'f' || key === 'F') {
+    toggleFavourite();
+    event.preventDefault();
+    return;
+  }
+  if (key === 'ArrowRight' || key === ' ') { advance(); event.preventDefault(); return; }
+  if (key === 'ArrowLeft') { move(-1); event.preventDefault(); return; }
+
+  const here = state.photos[currentIndex()];
+  if (!offered(here.index)) {
+    if (RATINGS.has(key) && here.photo_id) {
+      editLibrary(here, { rating: Number(key) });
+      advance();
+      event.preventDefault();
+    } else if (key.length === 1 && 'kKlLxXrRuU'.includes(key)) {
+      hint('Already imported — nothing to decide. Delete it from the card at Clean up card.');
+      event.preventDefault();
+    }
+    return;
+  }
 
   if (RATINGS.has(key)) {
     decide('keep', { rating: Number(key) });
@@ -591,24 +790,20 @@ function renderGrid() {
     // FR-1.3c, at the tile level: an unreadable frame is one gap.
     image.addEventListener('error', () => tile.classList.add('tile--broken'), { once: true });
     tile.querySelector('.tile__raw').hidden = !photo.has_raw;
-    tile.querySelector('.tile__caption').textContent = photo.name;
+    tile.querySelector('.tile__name').textContent = photo.name;
 
-    // Only frames actually on offer open in the single view. An already
-    // imported one is on the card and in the grid, and deliberately not
-    // something to decide about (C-3).
+    // Every frame opens in the single view. A new one is there to decide; an
+    // imported one has nothing to decide (C-3) but is still worth a look, a
+    // heart or a star — so opening it widens the walk to the whole card.
     const link = tile.querySelector('.tile__link');
-    const at = state.order.indexOf(photo.index);
-    if (at >= 0) {
-      link.href = `/?step=review&start=${encodeURIComponent(photo.name)}`;
-      link.title = `Review from ${photo.name}`;
-      link.addEventListener('click', (event) => {
-        event.preventDefault();
-        state.position = at;
-        setView('one');
-      });
-    } else {
-      link.removeAttribute('href');
-    }
+    link.href = `/?step=review&start=${encodeURIComponent(photo.name)}`;
+    link.title = `Open ${photo.name}`;
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      if (!offered(photo.index)) state.scope = 'all';
+      state.position = Math.max(0, walk().indexOf(photo.index));
+      setView('one');
+    });
     fragment.append(tile);
   }
   el('grid').replaceChildren(fragment);
@@ -616,6 +811,7 @@ function renderGrid() {
 }
 
 function drawTile(photo) {
+  drawCleanTile(photo);
   const tile = el('grid').querySelector(`[data-index="${photo.index}"]`);
   if (!tile) return;
   const meaning = DEDUP[photo.dedup] || { label: photo.dedup, title: '' };
@@ -627,7 +823,9 @@ function drawTile(photo) {
     if (decision.rating) label += ` ${'★'.repeat(decision.rating)}`;
     if (decision.keep_raw) label += ' + RAW';
   }
-  if (photo.stage === 'likely-in-library' && photo.backed_up) label += ' · backed up';
+  if (!offered(photo.index) && photo.rating) label += ` ${'★'.repeat(photo.rating)}`;
+  tile.querySelector('.tile__fav').hidden = !favourite(photo);
+  drawWhere(tile.querySelector('.tile__where'), photo);
   const badge = tile.querySelector('.tile__badge');
   badge.textContent = label;
   badge.title = `${stage.title} ${meaning.title}`.trim();
@@ -660,8 +858,11 @@ async function enterImport() {
       : 'Nothing to import.';
     return;
   }
-  if (state.planFor === state.scanId) return;
-  state.planFor = state.scanId;
+  // Re-planned whenever the keepers changed, not only on a new scan, so the
+  // plan never says a different number from the step above it.
+  const planKey = `${state.scanId}:${tally.keepers}:${tally.raw_keepers}`;
+  if (state.planFor === planKey) return;
+  state.planFor = planKey;
   await plan();
 }
 
@@ -694,6 +895,17 @@ async function plan() {
     note.textContent = String(error.message || error);
     note.className = 'importer__note importer__note--bad';
   }
+}
+
+function renderImportLede() {
+  const tally = state.card.cull.tally;
+  const likely = state.card.counts.dedup['likely-imported'];
+  el('import-lede').textContent = [
+    tally.keepers
+      ? `${tally.keepers} to import, ${gigabytes(tally.total_bytes)}.`
+      : 'Nothing kept to import.',
+    likely ? `${likely} already in the library by filename — confirming by hash.` : '',
+  ].filter(Boolean).join(' ');
 }
 
 function renderImport(tally, progress) {
@@ -997,7 +1209,7 @@ function enterTag() {
       refresh: async () => {
         const before = stepOf('tag').done;
         await load(false);
-        // Named the last one here: carry on to Format card.
+        // Named the last one here: carry on to Clean up card.
         if (!before && state.step === 'tag' && stepOf('tag').done) go('format', { flow: true });
       },
     });
@@ -1010,11 +1222,16 @@ el('tag-skip').addEventListener('click', () => {
   go('format', { flow: true });
 });
 
-// -------------------------------------------------------- 5. Format card
+// ------------------------------------------------------ 5. Clean up card
 
-/* The card-level answer: how many frames are at each stage, and whether the
- * card can be formatted in the camera without losing a frame that was not
- * deliberately rejected. */
+/* Choose what to delete from the card, delete it, then eject.
+ *
+ * The only place this app deletes from a card. Only a frame that is safe to
+ * lose can be ticked — one you rejected, or one verified on the archive
+ * drive — and every other tile says why it has to stay. Rejected frames start
+ * ticked, because rejecting one was already saying "I don't want this". The
+ * server checks the same rule again before it deletes anything.
+ */
 function renderLifecycle(lifecycle) {
   // With an archive drive, "backed up" means verified on that drive, and the
   // words on the page say so rather than leaving it to be inferred.
@@ -1024,58 +1241,59 @@ function renderLifecycle(lifecycle) {
       title: 'On the Mac, but not on the archive drive yet. The Archive step copies it.',
     };
     STAGE['backed-up'] = {
-      badge: 'on drive',
-      title: 'Copied to the archive drive and verified there.',
+      badge: 'imported',
+      title: 'In the library and verified on the archive drive.',
     };
-    for (const label of document.querySelectorAll('[data-archive-label]')) {
-      label.textContent = label.dataset.archiveLabel;
-    }
   }
   for (const [stage, count] of Object.entries(lifecycle.counts)) {
     const cell = el(`stage-${stage}`);
     if (cell) cell.textContent = count.toLocaleString();
   }
-  const note = el('format-note');
-  note.className = lifecycle.safe_to_format
-    ? 'lifecycle__format lifecycle__format--safe'
-    : 'lifecycle__format';
-  note.textContent = lifecycle.safe_to_format
-    ? (lifecycle.archive
-      ? 'Safe to format this card in the camera: every photo is on the archive drive or was rejected on purpose.'
-      : 'Safe to format this card in the camera: every photo is backed up or was rejected on purpose.')
-    : `Not safe to format yet: ${lifecycle.reasons.join(', ')}. `
-      + 'Nothing here deletes from the card — formatting it in the camera is the only thing that does.';
 }
 
-/* The drive's name, for "Everything you kept is on My Passport". */
+function deletable() { return state.photos.filter((photo) => photo.deletable); }
+function deletableCount() { return state.photos ? deletable().length : 0; }
+
+/* A fresh scan starts a fresh selection: the rejected frames. One made on
+ * this scan is kept, so walking away from the step and back loses nothing. */
+function seedSelection() {
+  if (state.selectedFor === state.scanId) return;
+  state.selectedFor = state.scanId;
+  state.selected = new Set(
+    state.photos.filter((photo) => photo.deletable && photo.stage === 'skip').map((p) => p.index),
+  );
+}
+
 async function enterFormat() {
   renderFormat();
-  if (state.drive) return;
-  try {
-    const status = await api('/api/status');
-    state.drive = state.archive ? status.archive : status.backup;
-    renderFormat();
-  } catch { /* the summary still reads without the drive's name */ }
 }
 
 function renderFormat() {
   if (!state.card) return;
-  const lifecycle = state.card.lifecycle;
-  const counts = lifecycle.counts;
-  const drive = state.archive ? (state.drive && (state.drive.volume || state.drive.drive))
-    || 'the archive drive' : 'the backup drive';
-  el('format-lede').textContent = lifecycle.safe_to_format
-    ? 'Nothing on this card would be lost by formatting it. Eject it, then format it in the camera.'
-    : 'Formatting this card now would lose something — see below. Ejecting it is always safe.';
-
+  seedSelection();
+  const counts = state.card.lifecycle.counts;
+  const drive = driveName();
+  const safe = deletableCount();
+  const total = state.photos.length;
   const notSafe = counts['keep'] + counts['likely-in-library'] + counts['in-library'];
+
+  el('format-lede').textContent = !total
+    ? 'This card is empty. Eject it whenever you like.'
+    : safe === total
+      ? `Every photo on this card is either rejected or safely on ${drive}. `
+        + 'Delete them here, or eject the card and format it in the camera.'
+      : `${safe} of ${total} photos on this card can be deleted. Tick the ones you want gone, `
+        + 'then Delete — or just eject the card.';
+
   const lines = [
     notSafe
-      ? [`${notSafe} you kept ${notSafe === 1 ? 'is' : 'are'} not safely on ${drive} yet.`, true]
-      : [`Everything you kept is on ${drive}.`, false],
-    counts['skip'] ? [`${counts['skip']} rejected — fine to lose.`, false] : null,
+      ? [`${notSafe} you kept ${notSafe === 1 ? 'is' : 'are'} not safely on ${drive} yet — `
+        + 'finish Import and Archive before these can be deleted.', true]
+      : counts['backed-up'] ? [`Everything you kept is on ${drive}.`, false] : null,
+    counts['skip'] ? [`${counts['skip']} rejected.`, false] : null,
     counts['leave']
-      ? [`${counts['leave']} left on the card, which formatting would lose.`, true] : null,
+      ? [`${counts['leave']} you chose to leave on the card — these stay, and formatting `
+        + 'the card in the camera would lose them.', true] : null,
     counts['undecided'] ? [`${counts['undecided']} not decided yet.`, true] : null,
   ].filter(Boolean);
   const list = el('format-summary');
@@ -1086,7 +1304,203 @@ function renderFormat() {
     if (bad) item.className = 'summary-list__bad';
     list.append(item);
   }
-  el('eject-row').hidden = false;
+
+  el('pick-rejected').textContent = `Rejected (${counts['skip']})`;
+  el('pick-rejected').disabled = !counts['skip'];
+  el('pick-safe').textContent = `Everything safe to delete (${safe})`;
+  el('pick-safe').disabled = !safe;
+  renderCleanGrid();
+  renderCleanCount();
+}
+
+function renderCleanGrid() {
+  const template = el('tile-template');
+  const fragment = document.createDocumentFragment();
+  for (const photo of state.photos) {
+    const tile = template.content.firstElementChild.cloneNode(true);
+    tile.dataset.index = photo.index;
+    const image = tile.querySelector('.tile__image');
+    image.src = photo.thumbnail_url;
+    image.addEventListener('error', () => tile.classList.add('tile--broken'), { once: true });
+    tile.querySelector('.tile__raw').hidden = !photo.has_raw;
+    tile.querySelector('.tile__name').textContent = photo.name;
+    const link = tile.querySelector('.tile__link');
+    link.href = '#';
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      pick(photo, event.shiftKey);
+    });
+    fragment.append(tile);
+  }
+  el('clean-grid').replaceChildren(fragment);
+  for (const photo of state.photos) drawCleanTile(photo);
+}
+
+function drawCleanTile(photo) {
+  const tile = el('clean-grid').querySelector(`[data-index="${photo.index}"]`);
+  if (!tile) return;
+  const ticked = state.selected.has(photo.index);
+  tile.className = `tile tile--clean ${photo.deletable ? '' : 'tile--locked'}`
+    + (ticked ? ' tile--ticked' : '');
+  tile.querySelector('.tile__fav').hidden = !favourite(photo);
+  drawWhere(tile.querySelector('.tile__where'), photo);
+  const badge = tile.querySelector('.tile__badge');
+  badge.textContent = photo.deletable
+    ? (ticked ? 'delete' : (photo.stage === 'skip' ? 'rejected' : 'safe to delete'))
+    : (photo.keep_reason || 'keep');
+  badge.title = photo.deletable
+    ? (photo.raw_only_here ? 'Its RAF was never imported, and goes with it.' : '')
+    : (photo.keep_reason || '');
+  const link = tile.querySelector('.tile__link');
+  link.setAttribute('role', 'checkbox');
+  link.setAttribute('aria-checked', String(ticked));
+  link.setAttribute('aria-disabled', String(!photo.deletable));
+  link.title = photo.deletable
+    ? `${photo.name} — click to ${ticked ? 'keep it on' : 'delete it from'} the card`
+    : `${photo.name} — ${photo.keep_reason}`;
+}
+
+function pick(photo, range) {
+  if (!photo.deletable) {
+    el('eject-note').textContent = `${photo.name} can't be deleted: ${photo.keep_reason}.`;
+    return;
+  }
+  el('eject-note').textContent = '';
+  const tick = !state.selected.has(photo.index);
+  let run = [photo];
+  if (range && state.lastPicked !== null) {
+    const [a, b] = [state.lastPicked, photo.index].sort((x, y) => x - y);
+    run = state.photos.filter((p) => p.index >= a && p.index <= b && p.deletable);
+  }
+  for (const each of run) {
+    if (tick) state.selected.add(each.index);
+    else state.selected.delete(each.index);
+    drawCleanTile(each);
+  }
+  state.lastPicked = photo.index;
+  renderCleanCount();
+}
+
+function chosen() { return state.photos.filter((p) => state.selected.has(p.index) && p.deletable); }
+
+function renderCleanCount() {
+  const picked = chosen();
+  const bytes = picked.reduce((sum, p) => sum + p.bytes, 0);
+  el('clean-count').textContent = picked.length
+    ? `${picked.length} ticked · ${gigabytes(bytes)}`
+    : 'Nothing ticked';
+  const go = el('clean-go');
+  go.disabled = !picked.length;
+  go.textContent = picked.length
+    ? `Delete ${picked.length} from card…`
+    : 'Delete from card';
+}
+
+function selectWhere(test) {
+  state.selected = new Set(state.photos.filter((p) => p.deletable && test(p)).map((p) => p.index));
+  state.lastPicked = null;
+  for (const photo of state.photos) drawCleanTile(photo);
+  renderCleanCount();
+}
+el('pick-rejected').addEventListener('click', () => selectWhere((p) => p.stage === 'skip'));
+el('pick-safe').addEventListener('click', () => selectWhere(() => true));
+el('pick-none').addEventListener('click', () => selectWhere(() => false));
+
+/* Ask the server what would go (a dry run), show that, and only send it
+ * again for real from the dialog's own button. */
+el('clean-go').addEventListener('click', async () => {
+  const picked = chosen();
+  if (!picked.length) return;
+  const result = el('clean-result');
+  result.hidden = true;
+  let plan;
+  try {
+    plan = await deleteRequest(picked, false);
+  } catch (error) {
+    showResult(String(error.message || error), true);
+    return;
+  }
+  el('confirm-title').textContent =
+    `Delete ${plan.count} photo${plan.count === 1 ? '' : 's'} from the card?`;
+  const strip = el('confirm-strip');
+  strip.replaceChildren();
+  for (const photo of picked.slice(0, 14)) {
+    const img = document.createElement('img');
+    img.src = photo.thumbnail_url;
+    img.alt = photo.name;
+    img.title = photo.name;
+    strip.append(img);
+  }
+  if (picked.length > 14) {
+    const more = document.createElement('span');
+    more.className = 'confirm__more';
+    more.textContent = `+${picked.length - 14} more`;
+    strip.append(more);
+  }
+  const rejected = picked.filter((p) => p.stage === 'skip').length;
+  const safe = picked.length - rejected;
+  const list = el('confirm-list');
+  list.replaceChildren();
+  for (const [text, bad] of [
+    [`Frees ${gigabytes(plan.bytes)} on the card.`, false],
+    rejected ? [`${rejected} you rejected — these exist nowhere else.`, true] : null,
+    safe ? [`${safe} already imported and verified on ${driveName()}.`, false] : null,
+    plan.raw_only_here
+      ? [`${plan.raw_only_here} RAF file${plan.raw_only_here === 1 ? '' : 's'} that ${plan.raw_only_here === 1 ? 'was' : 'were'} never imported go too.`, true]
+      : null,
+  ].filter(Boolean)) {
+    const item = document.createElement('li');
+    item.textContent = text;
+    if (bad) item.className = 'summary-list__bad';
+    list.append(item);
+  }
+  el('confirm-go').textContent = `Delete ${plan.count} photo${plan.count === 1 ? '' : 's'}`;
+  el('confirm-go').disabled = false;
+  el('confirm-delete').showModal();
+  el('confirm-cancel').focus();
+});
+
+el('confirm-cancel').addEventListener('click', () => el('confirm-delete').close());
+
+el('confirm-go').addEventListener('click', async () => {
+  const picked = chosen();
+  el('confirm-go').disabled = true;
+  el('confirm-go').textContent = 'Deleting…';
+  try {
+    const done = await deleteRequest(picked, true);
+    el('confirm-delete').close();
+    state.selectedFor = null;
+    if (done.card) render(done.card);
+    const failed = done.failed || [];
+    showResult(
+      `Deleted ${done.deleted.length} photo${done.deleted.length === 1 ? '' : 's'} `
+      + `(${gigabytes(done.bytes_freed)}) from the card.`
+      + (failed.length
+        ? ` ${failed.length} could not be deleted: `
+          + failed.map((f) => `${f.name} (${f.reason})`).join(', ') + '.'
+        : '')
+      + (done.warning ? ` ${done.warning}` : ' The card is read-only again.'),
+      Boolean(failed.length || done.warning),
+    );
+  } catch (error) {
+    el('confirm-delete').close();
+    showResult(String(error.message || error), true);
+  }
+});
+
+async function deleteRequest(photos, confirm) {
+  return api(`/api/card/${state.scanId}/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ indices: photos.map((p) => p.index), confirm }),
+  });
+}
+
+function showResult(text, bad) {
+  const result = el('clean-result');
+  result.hidden = false;
+  result.className = bad ? 'warning warning--bad' : 'notice';
+  result.textContent = text;
 }
 
 /* Eject, then say what to do next — including, if it is not safe, what
@@ -1106,7 +1520,7 @@ el('eject').addEventListener('click', async () => {
     el('card-name').textContent = '';
     showStatus('ejected', lifecycle && !lifecycle.safe_to_format
       ? `${name} is ejected. Before you format it in the camera: ${lifecycle.reasons.join(', ')}.`
-      : `${name} is ejected. You can take it out and format it in the camera.`);
+      : `${name} is ejected. You can take it out — and format it in the camera if you like.`);
     const library = document.createElement('a');
     library.href = '/library';
     library.className = 'button status__next';

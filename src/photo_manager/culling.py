@@ -115,6 +115,8 @@ class Decision:
     #: Pull the ``.RAF`` too (D-2). Opt-in per photo, always.
     keep_raw: bool = False
     decided_at: dt.datetime | None = None
+    #: The heart. Only on a keeper: it is carried into the library on import.
+    favourite: bool = False
 
     def __post_init__(self) -> None:
         if self.verdict not in Verdict.ALL:
@@ -354,6 +356,7 @@ class CullStore:
             "verdict": decision.verdict,
             "rating": decision.rating,
             "keep_raw": decision.keep_raw,
+            "favourite": decision.favourite,
             "at": (decision.decided_at or dt.datetime.now()).isoformat(timespec="seconds"),
         }, ensure_ascii=False)
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
@@ -385,6 +388,7 @@ class CullStore:
                     rating=int(record.get("rating", 0)),
                     keep_raw=bool(record.get("keep_raw", False)),
                     decided_at=_parse_time(record.get("at")),
+                    favourite=bool(record.get("favourite", False)),
                 )
             except (ValueError, TypeError, KeyError):
                 # A half-written final line is what a kill mid-write looks

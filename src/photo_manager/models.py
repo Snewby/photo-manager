@@ -69,6 +69,11 @@ class Photo:
     #: removes it at the next free-up regardless.
     keep_on_mac: bool | None = None
 
+    #: Marked with a heart: one of the ones you would show someone. Separate
+    #: from the rating on purpose — stars say how good a frame is, the heart
+    #: says you love it — and kept in the sidecar as ``xmp:Label``.
+    favourite: bool = False
+
     @property
     def has_raw(self) -> bool:
         """Derived, never stored on the instance, so the two cannot disagree.

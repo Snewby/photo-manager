@@ -34,13 +34,19 @@ Nothing may be *discarded* on the cheap verdict — it is for greying a tile out
 and skipping it by default. Anything that would drop a photo for good has to
 wait for the hash.
 
-**The card is read-only** (§4.1, NFR-3). Nothing in this module opens a file on
-it for writing, creates a directory, or renames anything; the tests prove it
-with a before-and-after snapshot rather than promising it.
+**The card is read-only** (§4.1, NFR-3), with one deliberate exception.
+Nothing here opens a file on it for writing, creates a directory, or renames
+anything; the tests prove it with a before-and-after snapshot rather than
+promising it. The exception is :func:`delete_frames`, which *Clean up card*
+calls to delete the frames the person ticked — each one rejected or verified
+on the archive drive, checked unchanged since the scan, logged first — with
+:func:`make_writable` before it and a read-only remount after.
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import os
 import string
 import sys
@@ -64,6 +70,9 @@ __all__ = [
     "card_writable",
     "remount_read_only",
     "eject_card",
+    "make_writable",
+    "CardDeletion",
+    "delete_frames",
     "CardError",
     "detect_card",
     "scan_card",
@@ -480,6 +489,97 @@ def eject_card(dcim_root: Path) -> None:
             f"The card could not be ejected: {exc} "
             f"Something may still be reading it — try again in a moment, or eject it in Finder."
         ) from exc
+
+
+def make_writable(dcim_root: Path) -> None:
+    """Have macOS mount the card writable, for *Delete from card* and nothing else.
+
+    Raises :class:`CardError` when the card stays read-only, which is what a
+    card with its lock switch on does — and that is said in so many words,
+    because it is the one fix the person holding the card can make.
+    """
+    if sys.platform != "darwin" or card_writable(dcim_root) is not False:
+        return
+    from .macos import DiskutilError, remount_read_write
+    try:
+        remount_read_write(dcim_root)
+    except DiskutilError as exc:
+        raise CardError(
+            f"The card could not be made writable to delete from it: {exc}"
+        ) from exc
+    if card_writable(dcim_root) is not True:
+        raise CardError(
+            "The card is locked, so nothing can be deleted from it. Eject it, slide "
+            "its lock switch up to unlock it, put it back in and press Delete again."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CardDeletion:
+    """What *Delete from card* actually did."""
+
+    #: Filenames of the frames whose every file is gone.
+    deleted: tuple[str, ...] = ()
+    bytes_freed: int = 0
+    #: (filename, why) for each frame left untouched.
+    failed: tuple[tuple[str, str], ...] = ()
+
+
+def delete_frames(
+    photos: Sequence[CardPhoto], *, log: Path, card: str
+) -> CardDeletion:
+    """Delete these frames from the card — JPEG and RAF together.
+
+    The only function in this app that deletes from a card, so it trusts
+    nothing it was handed: which frames may go is decided by the caller, but
+    each file is checked here to still be **the size it was when scanned**,
+    and a frame where any file is not is left whole and reported. A line naming
+    every file goes into *log*, fsynced, before the first one is unlinked, so
+    there is always a record of what this removed.
+
+    A memory card has no Trash — Finder's own delete on one is permanent too —
+    so this is ``unlink``. The AppleDouble ``._`` file macOS may have put
+    beside a photograph goes with it.
+    """
+    deleted: list[str] = []
+    failed: list[tuple[str, str]] = []
+    freed = 0
+    log.parent.mkdir(parents=True, exist_ok=True)
+    for photo in photos:
+        expected = [(photo.jpeg, photo.jpeg_bytes), (photo.raw, photo.raw_bytes)]
+        files = [(path, size) for path, size in expected if path is not None]
+        try:
+            changed = [path.name for path, size in files if path.stat().st_size != size]
+        except OSError as exc:
+            failed.append((photo.primary.name, f"could not be read ({exc.strerror or exc})"))
+            continue
+        if changed:
+            failed.append((photo.primary.name, "changed since the card was scanned"))
+            continue
+        with log.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(json.dumps({
+                "card": card,
+                "folder": photo.folder.name,
+                "files": [path.name for path, _ in files],
+                "bytes": sum(size for _, size in files),
+                "at": dt.datetime.now().isoformat(timespec="seconds"),
+            }) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            for path, size in files:
+                path.unlink()
+                freed += size
+                companion = path.with_name("._" + path.name)
+                try:
+                    companion.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError as exc:
+            failed.append((photo.primary.name, f"could not be deleted ({exc.strerror or exc})"))
+            continue
+        deleted.append(photo.primary.name)
+    return CardDeletion(deleted=tuple(deleted), bytes_freed=freed, failed=tuple(failed))
 
 
 class CardError(RuntimeError):

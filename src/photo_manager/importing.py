@@ -143,6 +143,8 @@ class PlannedImport:
     raw_bytes: int = 0
 
     rating: int = 0
+    #: Hearted while reviewing the card.
+    favourite: bool = False
     #: True when the name had to be suffixed to avoid an existing file (FR-6.5).
     collided: bool = False
 
@@ -349,6 +351,7 @@ def _assign_targets(
             raw_target=f"{directory}/{resolved[1]}" if wants_raw else None,
             raw_bytes=photo.raw_bytes if wants_raw else 0,
             rating=decision.rating,
+            favourite=decision.favourite,
             collided=suffix != 0,
         ))
 
@@ -515,7 +518,7 @@ def _import_one(
             # criterion 5, which is about Explorer becoming *more* useful.
             # An existing sidecar is still updated, because there the absence
             # of a rating is itself a change.
-            tags = Sidecar(rating=row.rating)
+            tags = Sidecar(rating=row.rating, favourite=row.favourite)
             for _, relative in planned.files:
                 destination = root / relative
                 if tags.empty and not sidecar_path(destination).exists():
@@ -600,6 +603,7 @@ def _row(
         focal_length=planned.metadata.focal_length,
         orientation=planned.metadata.orientation,
         rating=planned.rating,
+        favourite=planned.favourite,
     )
 
 

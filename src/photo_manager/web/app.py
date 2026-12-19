@@ -59,7 +59,7 @@ from ..archive import ArchiveError
 from ..offload import OffloadError
 from ..backup import BackupError
 from ..cards import CardError, CardLocation, CardPhoto, CardScan, CardStatus, Dedup
-from ..catalog import Catalog
+from ..catalog import ARCHIVED, Catalog
 from ..config import Settings
 from ..culling import Decision, Resume, Tally, Verdict
 from ..importing import ImportFailed, ImportOutcome, ImportPlan
@@ -108,6 +108,7 @@ class DecisionBody(BaseModel):
     verdict: Literal["undecided", "keep", "skip", "leave"] = Verdict.UNDECIDED
     rating: int = Field(default=0, ge=0, le=5)
     keep_raw: bool = False
+    favourite: bool = False
 
     def to_decision(self) -> Decision:
         return Decision(
@@ -116,6 +117,7 @@ class DecisionBody(BaseModel):
             # nothing will ever read; a skip is simply a skip.
             rating=self.rating if self.verdict == Verdict.KEEP else 0,
             keep_raw=self.keep_raw and self.verdict == Verdict.KEEP,
+            favourite=self.favourite and self.verdict == Verdict.KEEP,
         )
 
 
@@ -172,6 +174,28 @@ class PhotoTagBody(BaseModel):
     people: list[str] | None = None
     tags: list[str] | None = None
     rating: int | None = Field(default=None, ge=0, le=5)
+    favourite: bool | None = None
+
+
+class CardLibraryBody(BaseModel):
+    """The heart or the stars on a card frame that is already in the library.
+
+    These go straight to the library photograph — catalog and sidecar — since
+    the frame on the card has nothing left to decide."""
+
+    favourite: bool | None = None
+    rating: int | None = Field(default=None, ge=0, le=5)
+
+
+class CardDeleteBody(BaseModel):
+    """Which frames to delete from the card.
+
+    Dry unless ``confirm`` is true (rule 3): the same request without it
+    answers with exactly what would go, which is what the page shows in its
+    confirmation before sending it again for real."""
+
+    indices: list[int] = Field(default_factory=list)
+    confirm: bool = False
 
 
 class KeepOnMacBody(BaseModel):
@@ -435,6 +459,70 @@ def create_app(
             "decision": _decision_payload(decision),
             "tally": _tally_payload(app_state.tally(session)),
             "next": session.resume_at,
+        })
+
+    @app.put("/api/card/{scan_id}/photos/{index}/library")
+    def card_library(scan_id: str, index: int, body: CardLibraryBody) -> Response:
+        """Heart or rate a card frame that is already in the library.
+
+        The frame has nothing left to decide, but it is still a photograph
+        somebody is looking at; this writes to the library photograph it was
+        confirmed to be, the same way the Library's detail view does."""
+        photo = app_state.photo(scan_id, index)
+        if photo.dedup != Dedup.IMPORTED or photo.matched_photo_id is None:
+            raise NotCullableError(
+                f"{photo.primary.name} is not in the library yet; decide it on the card instead."
+            )
+        with _library(settings) as catalog:
+            row = _row(catalog, photo.matched_photo_id)
+            if body.favourite is not None:
+                tagging.set_photo_favourite(catalog, row.id, body.favourite)
+            if body.rating is not None:
+                tagging.set_photo_rating(catalog, row.id, body.rating)
+            row = _row(catalog, photo.matched_photo_id)
+        return _json({"index": index, "favourite": row.favourite, "rating": row.rating})
+
+    @app.post("/api/card/{scan_id}/delete")
+    def card_delete(scan_id: str, body: CardDeleteBody) -> Response:
+        """Delete frames from the card — the one write this app makes to it.
+
+        Only a frame you rejected, or one verified on the archive drive (or in
+        the last backup, without one), may go; asking for any other is refused
+        whole, with each frame's reason, rather than quietly trimmed. Without
+        ``confirm`` this is a dry run that answers with what would go."""
+        session = app_state.require(scan_id)
+        stages = _frame_stages(app_state, session)
+        wanted = sorted(set(body.indices))
+        for index in wanted:
+            session.photo(index)  # 404s an index the scan does not hold
+        refused = [
+            {"name": session.scan.photos[i].primary.name, "reason": stages[i]["keep_reason"]}
+            for i in wanted if not stages[i]["deletable"]
+        ]
+        plan = {
+            "scan_id": scan_id,
+            "count": len(wanted),
+            "bytes": sum(session.scan.photos[i].total_bytes for i in wanted),
+            "names": [session.scan.photos[i].primary.name for i in wanted],
+            "raw_only_here": sum(1 for i in wanted if stages[i]["raw_only_here"]),
+            "refused": refused,
+        }
+        if refused:
+            return JSONResponse(plan | {"detail": (
+                f"{len(refused)} of these cannot be deleted yet: "
+                + "; ".join(f"{r['name']} ({r['reason']})" for r in refused[:5])
+            )}, status_code=409, headers={"Cache-Control": "no-store"})
+        if not body.confirm or not wanted:
+            return _json(plan | {"dry_run": True})
+        result, warning = app_state.delete_from_card(scan_id, wanted)
+        fresh = app_state.session
+        return _json(plan | {
+            "dry_run": False,
+            "deleted": list(result.deleted),
+            "bytes_freed": result.bytes_freed,
+            "failed": [{"name": name, "reason": why} for name, why in result.failed],
+            "warning": warning,
+            "card": None if fresh is None else _session_payload(app_state, fresh),
         })
 
     @app.get("/api/card/{scan_id}/import")
@@ -746,8 +834,11 @@ def create_app(
         # fresh, and serves last week's after an update until a hard reload —
         # which cost ten minutes in WU-2.2 and showed the old backup strip
         # here. no-cache keeps the copy but asks first; unchanged is a 304.
+        # The pages themselves too: an old page with a new script finds none
+        # of the elements the script looks for, and draws nothing at all.
         response = await call_next(request)
-        if request.url.path.startswith("/static/"):
+        page = response.headers.get("content-type", "").startswith("text/html")
+        if request.url.path.startswith("/static/") or page:
             response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
@@ -857,6 +948,9 @@ def _apply_photo_tags(catalog: Catalog, photo_id: int, body: PhotoTagBody) -> li
     if "rating" in sent and body.rating is not None:
         tagging.set_photo_rating(catalog, photo_id, body.rating)
         applied.append("rating")
+    if "favourite" in sent and body.favourite is not None:
+        tagging.set_photo_favourite(catalog, photo_id, body.favourite)
+        applied.append("favourite")
     return applied
 
 
@@ -972,6 +1066,7 @@ def _filter(
     raw: bool | None = None,
     untagged: bool | None = None,
     storage: str | None = None,
+    favourite: bool | None = None,
 ) -> queries.Query:
     """FR-7.2's filter, read off a query string.
 
@@ -997,6 +1092,7 @@ def _filter(
         has_raw=raw,
         untagged=untagged,
         storage=storage,
+        favourite=favourite,
     )
 
 
@@ -1086,6 +1182,8 @@ def _query_params(query: queries.Query) -> str:
         pairs.append(("untagged", "true" if query.untagged else "false"))
     if query.storage is not None:
         pairs.append(("storage", query.storage))
+    if query.favourite is not None:
+        pairs.append(("favourite", "true" if query.favourite else "false"))
     return urlencode(pairs)
 
 
@@ -1108,7 +1206,9 @@ def _facet_payload(query: queries.Query, dimension: str,
     }
 
 
-def _tile_payload(photo: Photo, places: dict[int, str]) -> dict[str, Any]:
+def _tile_payload(
+    photo: Photo, places: dict[int, str], archived: frozenset[int] = frozenset()
+) -> dict[str, Any]:
     """What a tile draws, and nothing else.
 
     Deliberately leaner than :func:`_photo_summary`, which asks four questions
@@ -1128,7 +1228,22 @@ def _tile_payload(photo: Photo, places: dict[int, str]) -> dict[str, Any]:
         "location": places.get(photo.id),
         # Read off the row already fetched, so it costs the tile nothing.
         "on_mac": photo.on_mac,
+        "on_drive": photo.id in archived,
+        "favourite": photo.favourite,
     }
+
+
+def _archived_ids(catalog: Catalog, ids: list[int]) -> frozenset[int]:
+    """Which of these photographs are verified on the archive drive — one
+    query for a page of tiles, from the catalog, so the drive can be unplugged."""
+    if not ids or catalog.settings.archive_root is None:
+        return frozenset()
+    marks = ", ".join("?" for _ in ids)
+    return frozenset(
+        row[0] for row in catalog.connection.execute(
+            f"SELECT p.id FROM photo p WHERE p.id IN ({marks}) AND {ARCHIVED}", ids
+        )
+    )
 
 
 def _grid_payload(catalog: Catalog, query: queries.Query, *,
@@ -1137,6 +1252,7 @@ def _grid_payload(catalog: Catalog, query: queries.Query, *,
     ids = [photo.id for photo in results.photos if photo.id is not None]
     places = queries.places_for(catalog, ids)
     panel = queries.facets(catalog, query)
+    archived = _archived_ids(catalog, ids)
 
     return {
         "total": results.total,
@@ -1149,7 +1265,10 @@ def _grid_payload(catalog: Catalog, query: queries.Query, *,
         "library": catalog.photos.count(),
         "filtered": not query.is_empty,
         "params": _query_params(query),
-        "photos": [_tile_payload(photo, places) for photo in results.photos],
+        "photos": [_tile_payload(photo, places, archived) for photo in results.photos],
+        # Whether tiles should say where each photograph is, and the drive's name.
+        "archive": catalog.settings.archive_root is not None,
+        "drive": _drive_name(catalog.settings.archive_root),
         "facets": {
             dimension: [
                 _facet_payload(query, dimension, value)
@@ -1329,6 +1448,7 @@ def _photo_summary(catalog: Catalog, photo: Photo) -> dict[str, Any]:
         "captured_at": photo.captured_at.isoformat(timespec="seconds"),
         "captured_at_inferred": photo.captured_at_inferred,
         "rating": photo.rating,
+        "favourite": photo.favourite,
         "has_raw": photo.has_raw,
         # Two different statements, never collapsed: what applies to this
         # frame, and whether the frame said it for itself (FR-3.4).
@@ -1478,6 +1598,8 @@ def _session_payload(state: AppState, session: CardSession) -> dict[str, Any]:
         "confirm": _confirm_payload(session.confirm.snapshot()),
         "cull": _cull_payload(state, session),
         "lifecycle": lifecycle,
+        # "My Passport", so the page can say where things are by name.
+        "drive": _drive_name(state.settings.archive_root or state.settings.backup_root),
         "workflow": _workflow_payload(session, lifecycle, _card_outings(state, session)),
         "photos": [
             {**_photo_payload(session.scan_id, index, photo), **stages[index]}
@@ -1525,12 +1647,18 @@ def _frame_stages(state: AppState, session: CardSession) -> list[dict[str, Any]]
     else:
         backed_up = state.backed_up_hashes()
     hashes = state.catalog_hashes()
+    archive = state.settings.archive_root is not None
+    rows = state.catalog_rows([
+        photo.matched_photo_id for photo in session.scan.photos
+        if photo.dedup == Dedup.IMPORTED and photo.matched_photo_id is not None
+    ])
     stages: list[dict[str, Any]] = []
     for index, photo in enumerate(session.scan.photos):
         library_hash = hashes.get(photo.matched_photo_id) if photo.matched_photo_id else None
         in_backup = (
             None if backed_up is None or library_hash is None else library_hash in backed_up
         )
+        row = rows.get(photo.matched_photo_id) if photo.dedup == Dedup.IMPORTED else None
         if photo.dedup == Dedup.IMPORTED:
             stage = Stage.BACKED_UP if in_backup else Stage.IN_LIBRARY
         elif photo.dedup == Dedup.LIKELY_IMPORTED:
@@ -1544,8 +1672,40 @@ def _frame_stages(state: AppState, session: CardSession) -> list[dict[str, Any]]
                 verdict, Stage.UNDECIDED
             )
             in_backup = None
-        stages.append({"stage": stage, "backed_up": in_backup})
+        deletable = stage in (Stage.SKIP, Stage.BACKED_UP)
+        stages.append({
+            "stage": stage,
+            "backed_up": in_backup,
+            # Where the photograph is *besides* the card. Only a frame
+            # confirmed in the library has an answer; the rest are only here.
+            "photo_id": row.id if row is not None else None,
+            "on_mac": row.on_mac if row is not None else False,
+            "on_drive": bool(in_backup),
+            "favourite": row.favourite if row is not None else False,
+            "rating": row.rating if row is not None else None,
+            # Delete from card: what may go, and if not, why not — said on the
+            # frame, so a greyed-out tile is never a mystery.
+            "deletable": deletable,
+            "keep_reason": None if deletable else _KEEP_REASONS[stage](archive),
+            # A RAF on the card the library does not have: deleting the frame
+            # deletes the only copy, which the confirmation says out loud.
+            "raw_only_here": photo.has_raw and (
+                stage == Stage.SKIP or (row is not None and row.raw_path is None)
+            ),
+        })
     return stages
+
+
+#: Why a frame cannot be deleted from the card yet, in the words the tile shows.
+_KEEP_REASONS = {
+    Stage.UNDECIDED: lambda archive: "Not decided yet",
+    Stage.KEEP: lambda archive: "Kept — import it first",
+    Stage.LEAVE: lambda archive: "You chose to leave it on the card",
+    Stage.LIKELY_IN_LIBRARY: lambda archive: "Not confirmed in the library yet",
+    Stage.IN_LIBRARY: lambda archive: (
+        "Only on this Mac — archive it first" if archive else "Not in the last backup yet"
+    ),
+}
 
 
 def _lifecycle_payload(
@@ -1857,6 +2017,7 @@ def _decision_payload(decision: Decision) -> dict[str, Any]:
         "verdict": decision.verdict,
         "rating": decision.rating,
         "keep_raw": decision.keep_raw,
+        "favourite": decision.favourite,
         "decided": decision.decided,
     }
 

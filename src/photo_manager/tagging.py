@@ -61,6 +61,7 @@ __all__ = [
     "set_photo_people",
     "set_photo_tags",
     "set_photo_rating",
+    "set_photo_favourite",
     "resync_sidecars",
 ]
 
@@ -296,6 +297,19 @@ def set_photo_rating(catalog: Catalog, photo_id: int, rating: int) -> TagOutcome
         if photo is None:
             raise TagError(f"No photograph with id {photo_id}")
         catalog.photos.update(replace(photo, rating=rating))
+        return [photo_id]
+
+    return _apply(catalog, change)
+
+
+def set_photo_favourite(catalog: Catalog, photo_id: int, favourite: bool) -> TagOutcome:
+    """The heart, on or off — catalog and sidecar together, like a rating."""
+
+    def change() -> Iterable[int]:
+        photo = catalog.photos.get(photo_id)
+        if photo is None:
+            raise TagError(f"No photograph with id {photo_id}")
+        catalog.photos.update(replace(photo, favourite=bool(favourite)))
         return [photo_id]
 
     return _apply(catalog, change)

@@ -249,12 +249,13 @@
         <img class="card__image" alt="" loading="lazy" decoding="async">
         <span class="card__rating" hidden></span>
         <span class="card__raw" hidden>RAW</span>
-        <span class="card__drive" hidden title="Only on the archive drive">drive only</span>
+        <span class="card__fav" hidden title="Favourite">♥</span>
       </span>
     </button>
     <figcaption class="card__caption">
       <span class="card__when"></span>
       <span class="card__where"></span>
+      <span class="card__loc"></span>
     </figcaption>
   </figure>
 </template>
@@ -286,8 +287,13 @@
       <!-- The one edit that is a single click, so it is not inside a form. -->
       <div class="field">
         <span class="field__label">Rating</span>
-        <div id="stars" class="stars"></div>
+        <div class="rating-row">
+          <div id="stars" class="stars"></div>
+          <button id="d-fav" type="button" class="fav" aria-pressed="false"
+                  title="Favourite (F)" aria-label="Favourite">♡</button>
+        </div>
       </div>
+      <p id="d-where" class="where where--detail"></p>
 
       <form id="frame-form" class="fields" autocomplete="off">
         <p class="tag__hint detail__scope">This frame only</p>

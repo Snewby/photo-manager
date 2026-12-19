@@ -49,10 +49,12 @@ from ..archive import ArchiveError, ArchiveResult, ArchiveStatus
 from ..backup import BackupError, BackupResult
 from ..offload import OffloadError, OffloadResult
 from ..cards import (
-    CardError, CardLocation, CardPhoto, CardScan, Dedup, card_writable, confirm_imports,
-    detect_card, eject_card, remount_read_only, scan_card, settle_known,
+    CardDeletion, CardError, CardLocation, CardPhoto, CardScan, Dedup, card_writable,
+    confirm_imports, delete_frames, detect_card, eject_card, make_writable,
+    remount_read_only, scan_card, settle_known,
 )
 from ..catalog import Catalog
+from ..models import Photo
 from ..config import Settings
 from ..culling import (
     CullStore, Decision, PhotoKey, Resume, Tally, card_key, known_serials, tally,
@@ -897,6 +899,66 @@ class AppState:
             confirming.join(timeout=30.0)
         remount_read_only(location.dcim_root)
         return self.scan(force=True)
+
+    def delete_from_card(
+        self, scan_id: str, indices: list[int]
+    ) -> tuple[CardDeletion, str | None]:
+        """Delete these frames from the card, then put it back read-only.
+
+        Which frames *may* go is decided before this is called, from where
+        each one has got to (the web layer's ``_frame_stages``); this is the
+        half that touches the card. It refuses while an import is reading it,
+        stops a confirming pass, makes sure the card in the reader is still
+        the one that was scanned, and leaves it read-only again whatever
+        happens. Returns what was deleted, and a warning if the card could not
+        be put back read-only.
+        """
+        with self._lock:
+            session = self.require(scan_id)
+            if session.importing.running:
+                raise BusyError("An import is reading the card. Delete when it has finished.")
+            self._cancel_confirm()
+            photos = [session.photo(index) for index in indices]
+            dcim = session.scan.location.dcim_root
+            store = session.store
+        if dcim is None:
+            raise CardError("No card is attached.")
+        confirming = self._confirm_thread
+        if confirming is not None and confirming.is_alive():
+            confirming.join(timeout=30.0)
+        key = card_key(dcim, known=known_serials(self.settings))
+        if store is not None and store.path.stem != key:
+            raise CardError(
+                "The card in the reader is not the one on this page. Rescan it first."
+            )
+        make_writable(dcim)
+        warning = None
+        try:
+            result = delete_frames(
+                photos, log=self.settings.state_dir / "card-deletions.jsonl", card=key,
+            )
+        finally:
+            if card_writable(dcim):
+                try:
+                    remount_read_only(dcim)
+                except CardError as exc:
+                    warning = str(exc)
+        self.scan(force=True)
+        return result, warning
+
+    def catalog_rows(self, ids: list[int]) -> dict[int, Photo]:
+        """Catalog rows by id, for the frames on the card that are in the library."""
+        if not ids:
+            return {}
+        with open_catalog(self.settings) as catalog:
+            if catalog is None:
+                return {}
+            rows = {}
+            for photo_id in set(ids):
+                photo = catalog.photos.get(photo_id)
+                if photo is not None:
+                    rows[photo_id] = photo
+            return rows
 
     def eject_card(self) -> CardLocation:
         """Have macOS eject the card — the Format card step's last button.

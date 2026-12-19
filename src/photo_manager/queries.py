@@ -84,6 +84,7 @@ class QueryError(Exception):
 #: anything to say (FR-7.6).
 DIMENSIONS: tuple[str, ...] = (
     "triage",
+    "favourite",
     "location",
     "event",
     "person",
@@ -199,6 +200,9 @@ class Query:
     #: drive, or both.
     storage: str | None = None
 
+    #: True for the hearted ones only.
+    favourite: bool | None = None
+
     def __post_init__(self) -> None:
         if self.storage is not None and self.storage not in STORAGE:
             raise QueryError(
@@ -247,6 +251,8 @@ class Query:
                 return replace(self, since=first, until=last)
             case "storage":
                 return replace(self, storage=str(value))
+            case "favourite":
+                return replace(self, favourite=bool(value))
             case _:  # "raw"
                 return replace(self, has_raw=bool(value))
 
@@ -283,6 +289,8 @@ class Query:
                 return (self.since, self.until) == _month_bounds(value)
             case "storage":
                 return self.storage == value
+            case "favourite":
+                return self.favourite is not None and bool(self.favourite) == bool(value)
             case _:  # "raw"
                 return self.has_raw is not None and bool(self.has_raw) == bool(value)
 
@@ -315,6 +323,8 @@ class Query:
                 return replace(self, since=None, until=None)
             case "storage":
                 return replace(self, storage=None)
+            case "favourite":
+                return replace(self, favourite=None)
             case _:  # "raw"
                 return replace(self, has_raw=None)
 
@@ -475,8 +485,10 @@ class Facets:
     raw: tuple[FacetValue, ...] = ()
     triage: tuple[FacetValue, ...] = ()
     storage: tuple[FacetValue, ...] = ()
+    favourite: tuple[FacetValue, ...] = ()
 
     _BY_DIMENSION = {
+        "favourite": "favourite",
         "triage": "triage",
         "location": "locations",
         "event": "events",
@@ -548,6 +560,9 @@ def _clauses(query: Query) -> dict[str, tuple[str, list[object]]]:
 
     if query.storage is not None:
         clauses["storage"] = (f"({_STORAGE}) = ?", [query.storage])
+
+    if query.favourite is not None:
+        clauses["favourite"] = ("p.favourite = ?", [int(query.favourite)])
 
     return clauses
 
@@ -890,6 +905,7 @@ def facets(catalog: Catalog, query: Query = Query()) -> Facets:
         "month": _month_facets(catalog, query),
         "raw": _raw_facets(catalog, query),
         "storage": _storage_facets(catalog, query),
+        "favourite": _favourite_facets(catalog, query),
     }
     kept = {
         dimension: _keep_selected(catalog, query, dimension, values)
@@ -906,6 +922,7 @@ def facets(catalog: Catalog, query: Query = Query()) -> Facets:
         months=kept["month"],
         raw=kept["raw"],
         storage=kept["storage"],
+        favourite=kept["favourite"],
     )
 
 
@@ -971,6 +988,8 @@ def _selected_values(query: Query, dimension: str) -> tuple[object, ...]:
             return (month,) if month is not None and query.selects("month", month) else ()
         case "storage":
             return () if query.storage is None else (query.storage,)
+        case "favourite":
+            return () if query.favourite is None else (query.favourite,)
         case _:  # "raw"
             return () if query.has_raw is None else (query.has_raw,)
 
@@ -1003,6 +1022,8 @@ def _label_for(catalog: Catalog, dimension: str, value: object) -> str:
             return _month_label(str(value))
         case "storage":
             return _STORAGE_LABELS.get(str(value), str(value))
+        case "favourite":
+            return "♥ Favourites" if value else "Not favourites"
         case _:  # "raw"
             return "RAW kept" if value else "JPEG only"
 
@@ -1274,6 +1295,23 @@ def _storage_facets(catalog: Catalog, query: Query) -> tuple[FacetValue, ...]:
         for value in STORAGE
         if by_value.get(value)
     )
+
+
+def _favourite_facets(catalog: Catalog, query: Query) -> tuple[FacetValue, ...]:
+    """One row, the hearted ones — "not a favourite" is not a thing anyone
+    goes looking for, so it is not offered (it can still be asked for)."""
+    where, parameters = _where(query, without=["favourite"])
+    (count,) = catalog.connection.execute(
+        f'SELECT count(*) {_from(query, without=["favourite"])} '
+        f'{_and(where, "p.favourite = 1")}',
+        parameters,
+    ).fetchone()
+    if not count:
+        return ()
+    return (FacetValue(
+        value=True, label="♥ Favourites", count=int(count),
+        query=query.selecting("favourite", True),
+    ),)
 
 
 def _raw_facets(catalog: Catalog, query: Query) -> tuple[FacetValue, ...]:

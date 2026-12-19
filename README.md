@@ -99,8 +99,12 @@ photographs.
 
 ## Three rules that don't bend
 
-1. **The memory card is read-only.** Never write, delete or rename on it — and on
-   macOS, mount it read-only (see [On macOS](#on-macos)).
+1. **The memory card is read-only — except for Delete from card.** Nothing writes,
+   renames or deletes on it, and on macOS it is mounted read-only (see
+   [On macOS](#on-macos)). The one exception is the last step of the card workflow,
+   **Clean up card**, which deletes only the frames you tick there, only if each was
+   rejected or is verified on the archive drive, and puts the card back to read-only
+   straight after (see [5. Clean up card](#5-clean-up-card)).
 2. **Original photo bytes are never modified.** Metadata lives in SQLite and XMP
    sidecars beside the files.
 3. **Anything that moves or deletes real photos runs dry by default.**
@@ -110,7 +114,7 @@ photographs.
 ```
 src/photo_manager/     application code
   config.py            settings; the library root contract
-  cards.py             finds the card and reads it — never writes to it
+  cards.py             finds the card and reads it; deletes only for Clean up card
   culling.py           keep/leave/reject decisions, where they persist, what they'll cost
   importing.py         copies keepers into the library, verified byte for byte
   archive.py           mirrors the library onto the archive drive, verified, add-only
@@ -250,7 +254,7 @@ gets exercised with no card in the reader.
 ## The card workflow
 
 With a card in, <http://127.0.0.1:8000/> is a row of five steps — **Review → Import →
-Archive → Tag → Format card** — and opens on the first one that needs you. A step is
+Archive → Tag → Clean up card** — and opens on the first one that needs you. A step is
 ticked only when its work is really done, worked out from what the app already knows:
 frames not yet decided, keepers not yet imported, photographs not yet on the archive
 drive, this card's outings with no name. Walking past a step does not tick it. Each step
@@ -267,7 +271,8 @@ thumbnails, so the first screenful arrives in about 0.8 s.
 |---|---|
 | `K` | keep — import it to the Mac — and move on |
 | `L` | leave it on the card, and move on |
-| `X` | reject, and move on |
+| `X` | reject, and move on — it starts ticked to delete at Clean up card |
+| `F` | ♥ favourite, on or off (a favourite is always a keep) |
 | `1`–`5` | keep at that rating, and move on |
 | `0` | keep, no rating, and move on |
 | `R` | also keep the RAF for this frame |
@@ -276,9 +281,9 @@ thumbnails, so the first screenful arrives in about 0.8 s.
 | `G` | one at a time / grid |
 
 **Leave on card** and **Reject** both keep a frame out of the import. The difference is
-what formatting the card would mean: a rejected frame is fine to lose, a frame you chose
-to leave is not, and Format card says so. (On disk a reject is still written `skip`, so
-older decision files read the same.)
+what happens to it on the card: a rejected frame is fine to lose and starts ticked to
+delete at Clean up card, a frame you chose to leave is never deleted here. (On disk a
+reject is still written `skip`, so older decision files read the same.)
 
 **Nothing is copied, moved or deleted while you review.** Each decision is appended to
 `state\cull\<card-key>.jsonl` and fsynced before the keystroke is acknowledged, so
@@ -291,8 +296,24 @@ fill it. Decisions are remembered per card, keyed by the card's volume serial nu
 the same card in a different reader still picks up where you left off — and a
 reformatted one correctly starts again.
 
-Photos whose filename the catalog already knows are dimmed and marked `imported?` and are
-not offered for review. The Import step confirms them by hash in the background, and they
+**Favourites.** `F`, or the ♡ beside the verdict, hearts a frame. The heart is carried
+into the library on import, written to the sidecar as `xmp:Label="Favourite"` (which
+Lightroom and Bridge show as the label; another application's label is left alone), and
+the Library has a **Favourites** filter and a ♥ in its detail view (`F` there too).
+
+**Where each photograph is.** Every tile, and the bar under the big picture, says where
+the photograph is besides the card: *Only on card* for one not imported yet, otherwise
+**Mac** and **My Passport**, each ticked or crossed — so *both*, *Mac only* and
+*Passport only* (after Free up Mac space) all look different. Library tiles say the same.
+
+**New or the whole card.** One at a time walks the frames still to decide. **Whole card**
+walks everything on the card, imported frames included: they have nothing to decide, but
+you can look at them, ♥ them and rate them, and that goes straight to the library photo.
+Clicking an imported tile in the grid opens it the same way. A card with nothing new on
+it opens on the whole card.
+
+Photos whose filename the catalog already knows are marked `imported?` and are not
+offered for a decision. The Import step confirms them by hash in the background, and they
 become a flat `imported`. The two are never drawn the same way, because a filename match
 is a guess and a hash is not.
 
@@ -311,14 +332,32 @@ by itself; with the drive unplugged it says **Plug in My Passport** and waits.
 
 This card's outings that have nothing said about them — the Library's **To tag** list,
 narrowed to the card — with **Apply to all** for a card that was one trip. It can be
-skipped; naming can wait, and formatting the card cannot lose a tag.
+skipped; naming can wait, and deleting from the card cannot lose a tag.
 
-### 5. Format card
+### 5. Clean up card
 
-What formatting would lose: anything kept that is not yet on the drive, and anything you
-chose to leave on the card. Rejected frames are listed as fine to lose. Then **Eject
-card**, and format it in the camera. Nothing in this app deletes from the card;
-formatting it in the camera is the only thing that does.
+The whole card as a grid, to choose what to delete from it. **Only a frame that is safe
+to lose can be ticked:** one you rejected, or one verified on the archive drive (with no
+archive drive, in the last backup). Every other tile is greyed and says why — *Not
+decided yet*, *Kept — import it first*, *Only on this Mac — archive it first*, *You chose
+to leave it on the card*. Rejected frames start ticked; **Everything safe to delete**
+ticks the rest, **None** clears it, and shift-click ticks a run.
+
+**Delete N from card…** asks the server what would go (a dry run) and shows it — the
+thumbnails, the space freed, how many exist nowhere else, and any RAF that was never
+imported and goes with its frame — and only the dialog's own button deletes. Then the app:
+
+1. checks the card in the reader is the one on the page, and that every file is still
+   the size it was when scanned (one that is not is left alone and reported);
+2. on macOS, remounts the card read-write — a card whose **lock switch** is on cannot
+   be, and the page says to unlock it;
+3. writes a line per frame to `state/card-deletions.jsonl`, fsynced, then deletes the
+   JPEG and its RAF (a memory card has no Trash, so this is permanent);
+4. remounts the card read-only and rescans it.
+
+Asking for any frame that is not safe refuses the whole request rather than quietly
+trimming it. **Eject card** is always there; formatting in the camera is still the way
+to empty a card completely.
 
 ## Importing the keepers (step 2)
 
@@ -343,8 +382,8 @@ beside it only if you flagged it. Every copy is hashed as it is read and re-read
 disk and hashed again before its catalog row is committed, so an imported file is
 byte-identical to the one on the card or it is not in the library at all. A frame that
 fails is reported and the rest carry on. A photo already in the library is skipped. The
-import refuses to start if it would not leave a gigabyte free. **Nothing is ever deleted
-from the card.**
+import refuses to start if it would not leave a gigabyte free. **The import never
+deletes from the card.**
 
 Each photograph that has a rating also gets an XMP sidecar beside it
 (`2026-05-30_DSCF0615.jpg.xmp`), so the tags are attached to the files and not only to
