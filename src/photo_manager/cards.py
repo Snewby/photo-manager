@@ -78,6 +78,9 @@ __all__ = [
     "scan_card",
     "confirm_imports",
     "settle_known",
+    "Burst",
+    "bursts",
+    "BURST_GAP_SECONDS",
 ]
 
 
@@ -163,6 +166,10 @@ class CardPhoto:
     matched_photo_id: int | None = None
     #: Set by :func:`confirm_imports`. Not read during the cheap scan.
     content_hash: str | None = None
+    #: When the camera wrote the file, from the directory listing — the shot
+    #: time to within the filesystem's resolution (two seconds on FAT32), at
+    #: no cost. What groups a burst; never a substitute for EXIF's date.
+    modified: float | None = None
 
     @property
     def primary(self) -> Path:
@@ -703,7 +710,7 @@ def _group(folder: Path) -> tuple[dict[str, dict[str, _Half]], list[Path]]:
                 ignored.append(path)
                 continue
             suffix = path.suffix.casefold()
-            half = _Half(path, _entry_size(entry))
+            half = _Half(path, _entry_size(entry), _entry_mtime(entry))
             if suffix in _JPEG_SUFFIXES:
                 grouped[path.stem.casefold()]["jpeg"] = half
             elif suffix in _RAW_SUFFIXES:
@@ -717,6 +724,14 @@ def _group(folder: Path) -> tuple[dict[str, dict[str, _Half]], list[Path]]:
 class _Half:
     path: Path
     size: int
+    mtime: float | None = None
+
+
+def _entry_mtime(entry: os.DirEntry[str]) -> float | None:
+    try:
+        return entry.stat().st_mtime
+    except OSError:
+        return None
 
 
 def _entry_size(entry: os.DirEntry[str]) -> int:
@@ -744,7 +759,52 @@ def _photo(
         raw_bytes=0 if raw is None else raw.size,
         dedup=Dedup.NEW if matched is None else Dedup.LIKELY_IMPORTED,
         matched_photo_id=matched,
+        modified=primary.mtime,
     )
+
+
+#: Frames written this close together are one burst. Two seconds because that
+#: is FAT32's timestamp resolution: a burst at 8 frames a second lands on one
+#: tick or the next, and a gap of two ticks is a new moment.
+BURST_GAP_SECONDS = 2.0
+
+
+@dataclass(frozen=True, slots=True)
+class Burst:
+    """Where one frame sits in a run shot together."""
+
+    #: The index of the run's first frame: the same for every frame in it.
+    first: int
+    #: 1-based position in the run, and the run's length.
+    at: int
+    of: int
+
+
+def bursts(
+    photos: Sequence[CardPhoto], *, gap: float = BURST_GAP_SECONDS
+) -> list[Burst | None]:
+    """Group consecutive frames shot within *gap* seconds of each other.
+
+    One entry per photo, in the same order: a :class:`Burst`, or None for a
+    frame shot on its own. Consecutive in card order, which is shooting order;
+    a frame whose time is unknown ends a run rather than joining one.
+    """
+    runs: list[list[int]] = []
+    previous: float | None = None
+    for index, photo in enumerate(photos):
+        stamp = photo.modified
+        if runs and stamp is not None and previous is not None and 0 <= stamp - previous <= gap:
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+        previous = stamp
+    result: list[Burst | None] = [None] * len(photos)
+    for run in runs:
+        if len(run) < 2:
+            continue
+        for position, index in enumerate(run, start=1):
+            result[index] = Burst(first=run[0], at=position, of=len(run))
+    return result
 
 
 def confirm_imports(
@@ -848,6 +908,7 @@ def _with(photo: CardPhoto, **changes: object) -> CardPhoto:
         "dedup": photo.dedup,
         "matched_photo_id": photo.matched_photo_id,
         "content_hash": photo.content_hash,
+        "modified": photo.modified,
     }
     values.update(changes)
     return CardPhoto(**values)  # type: ignore[arg-type]

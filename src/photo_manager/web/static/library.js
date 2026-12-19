@@ -420,7 +420,13 @@ async function openDetail(id, { remember = true } = {}) {
   prefetchNeighbours(data.neighbours);
 }
 
+/* The 100% zoom over the photo view; see loupe.js. It keeps its point as you
+ * step to the next photo, so two frames can be compared at the same spot. */
+const loupe = Loupe.create(document.querySelector(".detail__stage"), $("detail-image"));
+loupe.urlFor = () => (state.detail ? `/api/library/photos/${state.detail.id}/original` : null);
+
 function closeDetail({ remember = true } = {}) {
+  loupe.close();
   frameTicket += 1;               // anything still in flight is no longer wanted
   $("detail").hidden = true;
   state.detail = null;
@@ -473,6 +479,7 @@ function drawDetail(photo) {
   };
 
   $("detail-name").textContent = photo.name;
+  loupe.follow(`/api/library/photos/${photo.id}/original`);
   drawPosition(photo.neighbours);
   drawStars(photo.rating);
   drawHeart(photo.favourite);
@@ -803,7 +810,9 @@ document.addEventListener("keydown", (event) => {
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-  if (event.key === "Escape") { closeDetail(); event.preventDefault(); }
+  if (event.key === "Escape" && loupe.isOpen) { loupe.close(); event.preventDefault(); }
+  else if (event.key === "Escape") { closeDetail(); event.preventDefault(); }
+  else if (event.key === "z" || event.key === "Z") { loupe.toggle(); event.preventDefault(); }
   else if (event.key === "ArrowLeft") { step(state.detail?.neighbours.previous); event.preventDefault(); }
   else if (event.key === "ArrowRight") { step(state.detail?.neighbours.next); event.preventDefault(); }
   else if (/^[0-5]$/.test(event.key)) { rate(Number(event.key)); event.preventDefault(); }

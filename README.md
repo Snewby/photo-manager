@@ -278,6 +278,8 @@ thumbnails, so the first screenful arrives in about 0.8 s.
 | `R` | also keep the RAF for this frame |
 | `←` `→` | back and forward without deciding |
 | `U` | undo this frame's decision |
+| `Z` | zoom to 100% (or click the picture where you want to look) |
+| `P` | in a burst: keep this frame, reject the burst's other undecided frames |
 | `G` | one at a time / grid |
 
 **Leave on card** and **Reject** both keep a frame out of the import. The difference is
@@ -305,6 +307,19 @@ the Library has a **Favourites** filter and a ♥ in its detail view (`F` there 
 the photograph is besides the card: *Only on card* for one not imported yet, otherwise
 **Mac** and **My Passport**, each ticked or crossed — so *both*, *Mac only* and
 *Passport only* (after Free up Mac space) all look different. Library tiles say the same.
+
+**Bursts.** Frames the camera wrote within two seconds of each other — FAT32's
+timestamp resolution, read from the directory listing at no cost — are one burst. In the
+grid each burst's tiles share a coloured top edge and say *burst 2/7*; in the single view
+a strip under the picture shows the whole burst with what has been decided on each. `P`
+(or **Keep this, reject the rest**) keeps the frame on screen, rejects the burst's other
+undecided frames, and moves past the burst. Frames already decided are left alone.
+
+**100% zoom.** `Z`, or a click on the picture, shows the camera's own JPEG at full size
+where you clicked; move the pointer to look around, and `Z`, `Esc` or a click goes back.
+The zoom keeps its spot as you move between frames, so arrowing through a burst compares
+the same detail in each. The Library's photo view has the same zoom, reading the file
+from the Mac or, for a photo only there, from the archive drive.
 
 **New or the whole card.** One at a time walks the frames still to decide. **Whole card**
 walks everything on the card, imported frames included: they have nothing to decide, but

@@ -58,7 +58,9 @@ from .. import offload
 from ..archive import ArchiveError
 from ..offload import OffloadError
 from ..backup import BackupError
-from ..cards import CardError, CardLocation, CardPhoto, CardScan, CardStatus, Dedup
+from ..cards import (
+    CardError, CardLocation, CardPhoto, CardScan, CardStatus, Dedup, bursts,
+)
 from ..catalog import ARCHIVED, Catalog
 from ..config import Settings
 from ..culling import Decision, Resume, Tally, Verdict
@@ -443,6 +445,21 @@ def create_app(
             },
         )
 
+    @app.get("/api/card/{scan_id}/photos/{index}/original")
+    def card_original(scan_id: str, index: int) -> Response:
+        """The frame's JPEG exactly as the camera wrote it, for the 100% zoom.
+
+        Read straight off the card (read-only; nothing is written) and sent
+        as it is: the browser decodes it and turns it by its EXIF orientation.
+        Immutable for the life of the scan, like every card URL."""
+        photo = app_state.photo(scan_id, index)
+        if photo.jpeg is None:
+            raise UnknownPhotoError(f"{photo.primary.name} has no JPEG to show at full size.")
+        return FileResponse(
+            photo.jpeg, media_type="image/jpeg",
+            headers={"Cache-Control": _THUMBNAIL_CACHE_CONTROL},
+        )
+
     @app.put("/api/card/{scan_id}/photos/{index}/decision")
     def card_decision(scan_id: str, index: int, body: DecisionBody) -> Response:
         """Keep, skip, rate or flag one frame (FR-4.2, FR-4.3).
@@ -805,6 +822,23 @@ def create_app(
         with _library(settings) as catalog:
             return _cached_image(catalog, _row(catalog, photo_id),
                                  app_state.previews, tier="preview")
+
+    @app.get("/api/library/photos/{photo_id}/original")
+    def library_original(photo_id: int) -> Response:
+        """The photograph's JPEG at full size, for the 100% zoom — from the Mac,
+        or from the archive drive for one that is only there."""
+        with _library(settings) as catalog:
+            photo = _row(catalog, photo_id)
+            path = catalog.locate(photo.library_path)
+        if path is None:
+            raise NoSuchRowError(
+                f"{photo.library_path} is only on the archive drive, which is not plugged in."
+                if not photo.on_mac else f"{photo.library_path} is in the catalog but not on disk"
+            )
+        return FileResponse(
+            path, media_type="image/jpeg",
+            headers={"Cache-Control": _THUMBNAIL_CACHE_CONTROL},
+        )
 
     @app.get("/api/library/vocabulary/{kind}")
     def library_vocabulary(kind: str, q: str = "", limit: int = 10) -> Response:
@@ -1588,6 +1622,7 @@ def _session_payload(state: AppState, session: CardSession) -> dict[str, Any]:
     scan = session.scan
     stages = _frame_stages(state, session)
     lifecycle = _lifecycle_payload(stages, archive=state.settings.archive_root is not None)
+    runs = bursts(scan.photos)
     return {
         "scan_id": session.scan_id,
         "scanned_at": session.scanned_at.isoformat(timespec="seconds"),
@@ -1602,7 +1637,14 @@ def _session_payload(state: AppState, session: CardSession) -> dict[str, Any]:
         "drive": _drive_name(state.settings.archive_root or state.settings.backup_root),
         "workflow": _workflow_payload(session, lifecycle, _card_outings(state, session)),
         "photos": [
-            {**_photo_payload(session.scan_id, index, photo), **stages[index]}
+            {
+                **_photo_payload(session.scan_id, index, photo),
+                **stages[index],
+                # Frames shot together, so review can show and judge them as one.
+                "burst": None if runs[index] is None else {
+                    "first": runs[index].first, "at": runs[index].at, "of": runs[index].of,
+                },
+            }
             for index, photo in enumerate(scan.photos)
         ],
         "ignored": [path.name for path in scan.ignored],
@@ -1988,6 +2030,10 @@ def _photo_payload(scan_id: str, index: int, photo: CardPhoto) -> dict[str, Any]
         "matched_photo_id": photo.matched_photo_id,
         "thumbnail_url": f"/api/card/{scan_id}/photos/{index}/thumbnail",
         "preview_url": f"/api/card/{scan_id}/photos/{index}/preview",
+        # The camera's own JPEG, for the 100% zoom. None for a RAF on its own,
+        # which no browser can draw.
+        "original_url": None if photo.jpeg is None
+        else f"/api/card/{scan_id}/photos/{index}/original",
     }
 
 

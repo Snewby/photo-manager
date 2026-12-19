@@ -1047,6 +1047,8 @@ body {
 }
 
 .detail__stage {
+  position: relative;
+  overflow: hidden;
   display: grid;
   place-items: center;
   min-width: 0;
@@ -1421,3 +1423,88 @@ body {
   color: var(--text-dim);
 }
 .grid__day:first-child { margin-top: 0; }
+
+/* ---- the 100% zoom (loupe.js) ------------------------------------------- */
+.stage__image, .detail__image { cursor: zoom-in; }
+.loupe {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: #0b0c0e;
+  cursor: zoom-out;
+  z-index: 3;
+}
+.loupe__image {
+  position: absolute;
+  left: 0;
+  top: 0;
+  max-width: none;
+  max-height: none;
+  user-select: none;
+}
+/* While the full-size file arrives the preview stays visible underneath. */
+.loupe--loading { background: transparent; }
+.loupe--loading .loupe__image { visibility: hidden; }
+.loupe__label {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: rgba(16, 18, 21, 0.86);
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+/* ---- bursts ------------------------------------------------------------- */
+.burst {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-raised);
+}
+.burst__label { color: var(--accent); font-size: 12px; white-space: nowrap; }
+.burst__strip { display: flex; gap: 4px; overflow-x: auto; flex: 1; min-width: 0; }
+.burst__frame {
+  position: relative;
+  flex: none;
+  width: 72px;
+  height: 48px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #0f1114;
+  cursor: pointer;
+}
+.burst__frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.burst__frame--on { border-color: var(--accent); }
+.burst__frame[data-verdict="skip"] img { opacity: 0.4; }
+.burst__mark {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  font-size: 11px;
+  font-weight: 600;
+  text-shadow: 0 1px 2px #000;
+}
+.burst__frame[data-verdict="keep"] .burst__mark { color: var(--new); }
+.burst__frame[data-verdict="skip"] .burst__mark { color: var(--bad); }
+.burst__frame[data-verdict="leave"] .burst__mark { color: var(--likely); }
+.burst__pick { flex: none; }
+.tile__burst {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  background: rgba(16, 18, 21, 0.86);
+  color: var(--accent);
+}
+.tile--burst .tile__frame { border-top: 3px solid var(--accent); }
+.tile--burst-alt .tile__frame { border-top-color: var(--rescued); }
+.tile--burst-alt .tile__burst { color: var(--rescued); }

@@ -342,6 +342,7 @@ function renderReviewLede() {
       + 'Look through them, ♥ favourites, or go on to Clean up card.'
     : `${state.order.length} new on this card · ${undecided} still to decide`
       + (imported ? ` · ${imported} already imported` : '')
+      + (burstCount() ? ` · ${burstCount()} burst${burstCount() === 1 ? '' : 's'}` : '')
       + '. Import to Mac, leave on the card, or reject.';
 }
 
@@ -372,6 +373,7 @@ function showReview() {
 
 function setView(view) {
   state.view = view;
+  if (view !== 'one') loupe.close();
   showReview();
 }
 el('view-one').addEventListener('click', () => setView('one'));
@@ -438,6 +440,8 @@ function show() {
   state.lastIndex = currentIndex();
   const index = currentIndex();
   const photo = state.photos[index];
+  loupe.follow(photo.original_url);
+  renderBurst(photo);
   image.hidden = false;
   if (image.dataset.url !== photo.preview_url) {
     image.classList.add('is-loading');
@@ -557,10 +561,14 @@ function renderTally(tally) {
   }
 }
 
-function decide(verdict, { rating, keepRaw, fav } = {}) {
-  const index = currentIndex();
+function decide(verdict, options = {}) {
+  decideAt(currentIndex(), verdict, options);
+}
+
+function decideAt(index, verdict, { rating, keepRaw, fav } = {}) {
   const previous = state.decisions[String(index)];
-  const current = currentDecision();
+  const current = previous
+    || { verdict: 'undecided', rating: 0, keep_raw: false, favourite: false, decided: false };
 
   const decision = {
     verdict,
@@ -625,6 +633,8 @@ function reflect(index, decision) {
   renderRail();
   drawTile(photo);
   renderReviewLede();
+  const here = state.photos[currentIndex()];
+  if (here && here.burst && photo.burst && here.burst.first === photo.burst.first) renderBurst(here);
 }
 
 const KEEP_REASON = {
@@ -672,6 +682,118 @@ function toggleFavourite() {
   }
 }
 el('fav').addEventListener('click', toggleFavourite);
+
+// ------------------------------------------------------------ bursts, zoom
+
+/* The 100% zoom over the single view; see loupe.js. */
+const loupe = Loupe.create(el('stage'), el('preview'));
+loupe.urlFor = () => {
+  const index = currentIndex();
+  return index === undefined ? null : state.photos[index].original_url;
+};
+
+/** Every frame of the burst *photo* is in, in order. */
+function burstOf(photo) {
+  if (!photo.burst) return [photo];
+  return state.photos.filter((p) => p.burst && p.burst.first === photo.burst.first);
+}
+
+function burstStarts() {
+  return [...new Set(state.photos.filter((p) => p.burst).map((p) => p.burst.first))];
+}
+
+function burstCount() { return burstStarts().length; }
+
+/* A burst marker on a grid tile, coloured by alternating bursts so two runs
+ * that sit side by side still read as two. */
+function drawBurstMark(tile, photo) {
+  const mark = tile.querySelector('.tile__burst');
+  tile.classList.toggle('tile--burst', Boolean(photo.burst));
+  if (!photo.burst) { mark.hidden = true; return; }
+  tile.classList.toggle('tile--burst-alt', burstStarts().indexOf(photo.burst.first) % 2 === 1);
+  mark.hidden = false;
+  mark.textContent = `burst ${photo.burst.at}/${photo.burst.of}`;
+  mark.title = `Shot together with ${photo.burst.of - 1} other frame`
+    + `${photo.burst.of === 2 ? '' : 's'}`;
+}
+
+/* The strip under the big picture: the whole burst, each frame with what has
+ * been decided, the one on screen outlined. Click one to look at it. */
+function renderBurst(photo) {
+  const box = el('burst');
+  const frames = burstOf(photo);
+  if (frames.length < 2) { box.hidden = true; return; }
+  box.hidden = false;
+  el('burst-label').textContent = `Burst · ${photo.burst.at} of ${photo.burst.of}`;
+  const strip = el('burst-strip');
+  if (strip.dataset.first !== String(photo.burst.first) || strip.dataset.scan !== state.scanId) {
+    strip.dataset.first = String(photo.burst.first);
+    strip.dataset.scan = state.scanId;
+    strip.replaceChildren(...frames.map((frame) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'burst__frame';
+      button.dataset.index = frame.index;
+      button.title = frame.name;
+      const img = document.createElement('img');
+      img.src = frame.thumbnail_url;
+      img.alt = frame.name;
+      const mark = document.createElement('span');
+      mark.className = 'burst__mark';
+      button.append(img, mark);
+      button.addEventListener('click', () => {
+        if (!walk().includes(frame.index)) state.scope = 'all';
+        state.position = walk().indexOf(frame.index);
+        show();
+      });
+      return button;
+    }));
+  }
+  for (const button of strip.children) {
+    const frame = state.photos[Number(button.dataset.index)];
+    const verdict = offered(frame.index)
+      ? (state.decisions[String(frame.index)] || {}).verdict || 'undecided'
+      : 'imported';
+    button.classList.toggle('burst__frame--on', frame.index === photo.index);
+    button.dataset.verdict = verdict;
+    button.querySelector('.burst__mark').textContent =
+      { keep: '✓', skip: '✗', leave: 'L', imported: '•', undecided: '' }[verdict] || '';
+  }
+  const undecidedOthers = frames.filter((f) => f.index !== photo.index && offered(f.index)
+    && !(state.decisions[String(f.index)] || {}).decided).length;
+  el('burst-pick').hidden = !offered(photo.index);
+  el('burst-pick').textContent = undecidedOthers
+    ? `Keep this, reject the other ${undecidedOthers} (P)`
+    : 'Keep this one (P)';
+}
+
+/* P: keep the frame on screen and reject the burst's other undecided frames,
+ * then move past the burst. Frames already decided are left as they are. */
+function pickFromBurst() {
+  const photo = state.photos[currentIndex()];
+  if (!photo || !offered(photo.index)) {
+    hint('Already imported — nothing to pick here.');
+    return;
+  }
+  const current = currentDecision();
+  decideAt(photo.index, 'keep', { fav: current.favourite });
+  const rejected = burstOf(photo).filter((frame) => frame.index !== photo.index
+    && offered(frame.index) && !(state.decisions[String(frame.index)] || {}).decided);
+  for (const frame of rejected) decideAt(frame.index, 'skip');
+  const frames = burstOf(photo).map((f) => f.index);
+  const after = walk().findIndex((index, at) => at > state.position && !frames.includes(index));
+  if (after >= 0) {
+    state.position = after;
+    show();
+  } else {
+    renderVerdict();
+    renderBurst(photo);
+  }
+  hint(rejected.length
+    ? `Kept ${photo.name} and rejected ${rejected.length} other${rejected.length === 1 ? '' : 's'} in the burst.`
+    : `Kept ${photo.name}.`);
+}
+el('burst-pick').addEventListener('click', pickFromBurst);
 
 function hint(text) {
   el('stage-message').textContent = text;
@@ -733,6 +855,9 @@ window.addEventListener('keydown', (event) => {
     event.preventDefault();
     return;
   }
+  if (key === 'z' || key === 'Z') { loupe.toggle(); event.preventDefault(); return; }
+  if (key === 'Escape' && loupe.isOpen) { loupe.close(); event.preventDefault(); return; }
+  if (key === 'p' || key === 'P') { pickFromBurst(); event.preventDefault(); return; }
   if (key === 'ArrowRight' || key === ' ') { advance(); event.preventDefault(); return; }
   if (key === 'ArrowLeft') { move(-1); event.preventDefault(); return; }
 
@@ -826,6 +951,7 @@ function drawTile(photo) {
   if (!offered(photo.index) && photo.rating) label += ` ${'★'.repeat(photo.rating)}`;
   tile.querySelector('.tile__fav').hidden = !favourite(photo);
   drawWhere(tile.querySelector('.tile__where'), photo);
+  drawBurstMark(tile, photo);
   const badge = tile.querySelector('.tile__badge');
   badge.textContent = label;
   badge.title = `${stage.title} ${meaning.title}`.trim();

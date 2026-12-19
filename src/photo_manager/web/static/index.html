@@ -82,10 +82,18 @@
         <span id="position" class="bar__position">—</span>
         <span id="filename" class="bar__filename">—</span>
       </div>
-      <main class="stage">
-        <img id="preview" class="stage__image" alt="">
+      <main id="stage" class="stage">
+        <img id="preview" class="stage__image" alt="" title="Click to zoom to 100% (Z)">
         <p id="stage-message" class="stage__message"></p>
       </main>
+      <!-- The frames shot with this one. Judge a burst as one thing: compare,
+           then P keeps the one on screen and rejects the rest. -->
+      <div id="burst" class="burst" hidden>
+        <span id="burst-label" class="burst__label"></span>
+        <div id="burst-strip" class="burst__strip"></div>
+        <button id="burst-pick" type="button" class="button button--quiet burst__pick"
+                title="Keep this frame, reject the undecided rest of the burst (P)">Keep this, reject the rest</button>
+      </div>
       <footer class="verdict">
         <button id="fav" type="button" class="fav" aria-pressed="false"
                 title="Favourite (F)" aria-label="Favourite">♡</button>
@@ -108,6 +116,8 @@
         <span><kbd>0</kbd> keep, no stars</span>
         <span><kbd>R</kbd> also keep RAW</span>
         <span><kbd>U</kbd> undo</span>
+        <span><kbd>Z</kbd> zoom 100%</span>
+        <span><kbd>P</kbd> pick from burst</span>
         <span><kbd>←</kbd> <kbd>→</kbd> previous / next</span>
         <span><kbd>G</kbd> grid</span>
         <span><kbd>?</kbd> more</span>
@@ -239,6 +249,8 @@
     <dt>← →</dt><dd>back and forward without deciding</dd>
     <dt>U</dt><dd>undo this frame's decision</dd>
     <dt>G</dt><dd>switch between one at a time and the grid</dd>
+    <dt>Z</dt><dd>zoom to 100% (or click the picture where you want to look); it stays at the same spot as you move between frames</dd>
+    <dt>P</dt><dd>in a burst: keep this frame, reject the others you haven't decided</dd>
   </dl>
   <p class="help__note">
     Nothing is copied or deleted while you review. <b>Keep</b> marks a frame
@@ -259,6 +271,7 @@
       <span class="tile__badge"></span>
       <span class="tile__raw" hidden>RAW</span>
       <span class="tile__fav" hidden title="Favourite">♥</span>
+      <span class="tile__burst" hidden></span>
       <span class="tile__check" aria-hidden="true"></span>
     </div>
     </a>
@@ -280,6 +293,7 @@
 
 <script src="/static/strip.js"></script>
 <script src="/static/totag.js"></script>
+<script src="/static/loupe.js"></script>
 <script src="/static/card.js"></script>
 </body>
 </html>

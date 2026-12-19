@@ -24,6 +24,7 @@ import pytest
 
 from photo_manager import cards
 from photo_manager.cards import (
+    CardPhoto,
     CardStatus,
     Dedup,
     candidate_volumes,
@@ -791,3 +792,45 @@ def test_a_wrong_drive_letter_on_the_real_machine_is_not_an_empty_grid(
 
     assert location.status == CardStatus.CONFIGURED_PATH_MISSING
     assert location.elsewhere  # and it names the real one
+
+
+# ----------------------------------------------------------------------
+# Bursts
+# ----------------------------------------------------------------------
+
+
+def _frame(name: str, modified: float | None) -> CardPhoto:
+    return CardPhoto(stem=name, folder=Path("100_FUJI"), jpeg=Path(name), jpeg_bytes=1,
+                     modified=modified)
+
+
+def test_frames_shot_within_two_seconds_are_one_burst() -> None:
+    from photo_manager.cards import Burst, bursts
+
+    frames = [
+        _frame("a.JPG", 100.0),
+        _frame("b.JPG", 100.0),   # same FAT tick
+        _frame("c.JPG", 102.0),   # next tick: still the burst
+        _frame("d.JPG", 110.0),   # a new moment, alone
+        _frame("e.JPG", 200.0),
+        _frame("f.JPG", 201.0),
+        _frame("g.JPG", None),    # unknown time never joins a run
+    ]
+
+    assert bursts(frames) == [
+        Burst(first=0, at=1, of=3), Burst(first=0, at=2, of=3), Burst(first=0, at=3, of=3),
+        None,
+        Burst(first=4, at=1, of=2), Burst(first=4, at=2, of=2),
+        None,
+    ]
+
+
+def test_the_scan_records_when_each_frame_was_written(
+    settings: Settings, card: Path, volume: Path
+) -> None:
+    put(card, "DSCF0001.JPG", fixtures.BURST_FIRST)
+    os.utime(card / "DSCF0001.JPG", (1_700_000_000, 1_700_000_000))
+
+    [photo] = scan_card(settings, location=detect_card(settings, volumes=[volume])).photos
+
+    assert photo.modified == 1_700_000_000

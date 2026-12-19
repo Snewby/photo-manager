@@ -24,6 +24,7 @@ whole HTTP surface rather than by promising it.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 import shutil
 import threading
@@ -3541,3 +3542,65 @@ def test_the_pages_are_revalidated_too(settings: Settings, card: Path) -> None:
     with client_for(settings) as client:
         assert client.get("/").headers["cache-control"] == "no-cache"
         assert client.get("/library").headers["cache-control"] == "no-cache"
+
+
+# ----------------------------------------------------------------------
+# Bursts and the 100% zoom
+# ----------------------------------------------------------------------
+
+
+def test_frames_shot_together_come_back_as_a_burst(settings: Settings, card: Path) -> None:
+    names = ("DSCF0001.JPG", "DSCF0002.JPG", "DSCF0003.JPG", "DSCF0004.JPG")
+    for name, stamp in zip(names, (1000, 1000, 1002, 1060)):
+        put(card, name, fixtures.BURST_FIRST)
+        os.utime(card / name, (stamp, stamp))
+
+    with client_for(settings) as client:
+        photos = client.get("/api/card").json()["photos"]
+
+    assert [p["burst"] for p in photos] == [
+        {"first": 0, "at": 1, "of": 3},
+        {"first": 0, "at": 2, "of": 3},
+        {"first": 0, "at": 3, "of": 3},
+        None,
+    ]
+
+
+def test_the_zoom_gets_the_camera_s_own_jpeg(settings: Settings, card: Path) -> None:
+    put(card, "DSCF0807.JPG", fixtures.RAW_PAIR_JPEG)
+
+    with client_for(settings) as client:
+        photo = client.get("/api/card").json()["photos"][0]
+        response = client.get(photo["original_url"])
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content == fixtures.RAW_PAIR_JPEG.read_bytes()
+
+
+def test_a_raf_on_its_own_has_no_full_size_jpeg(settings: Settings, card: Path) -> None:
+    put(card, "DSCF0807.RAF", fixtures.RAW_PAIR_RAF)
+
+    with client_for(settings) as client:
+        body = client.get("/api/card").json()
+        response = client.get(f"/api/card/{body['scan_id']}/photos/0/original")
+
+    assert body["photos"][0]["original_url"] is None
+    assert response.status_code == 404
+
+
+def test_the_library_zoom_gets_the_photo_at_full_size(settings: Settings) -> None:
+    seed(settings, content_hash=content_hash(fixtures.JPEG_WITHOUT_RAW),
+         library_path="2026/2026-01/DSCF1029.JPG", original_name="DSCF1029.JPG")
+    (settings.library_root / "2026" / "2026-01").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fixtures.JPEG_WITHOUT_RAW,
+                 settings.library_root / "2026" / "2026-01" / "DSCF1029.JPG")
+
+    with client_for(settings) as client:
+        photo_id = grid(client)["photos"][0]["id"]
+        response = client.get(f"/api/library/photos/{photo_id}/original")
+        missing = client.get("/api/library/photos/9999/original")
+
+    assert response.status_code == 200
+    assert response.content == fixtures.JPEG_WITHOUT_RAW.read_bytes()
+    assert missing.status_code == 404
